@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang/glog"
@@ -15,6 +16,13 @@ import (
 const processStartTimeout = 10 * time.Second
 const processRestartTimeout = processStartTimeout
 const waitingProcessReconcileInterval = 10 * time.Second
+
+// processGenerationCounter assigns a unique generation to each process instance.
+var processGenerationCounter atomic.Uint64
+
+func nextProcessGeneration() uint64 {
+	return processGenerationCounter.Add(1)
+}
 
 // ProcessManager manages a set of ptpProcess
 // which could be ptp4l, phc2sys or timemaster.
@@ -134,9 +142,22 @@ func (pm *ProcessManager) processEvents(ctx context.Context) {
 				glog.V(20).Info("ProcessManager: event forwarder stopped (inbound closed)")
 				return
 			}
+			var p process.Process
 			ps, isPS := ev.Data.(*event.ProcessStatusData)
 			if isPS {
-				if p := pm.findProcess(ev); p != nil {
+				p = pm.findProcess(ev)
+				// Drop stale events from superseded instances;
+				// generation 0 is unattributed and accepted.
+				var processGen uint64
+				if p != nil {
+					processGen = p.Generation()
+				}
+				if ps.Generation != 0 && processGen != ps.Generation {
+					glog.V(2).Infof("ProcessManager: process_status stale for %s cfg=%s event-gen=%d process-gen=%d, dropped",
+						ev.Source, ev.CfgName, ps.Generation, processGen)
+					continue
+				}
+				if p != nil {
 					UpdateProcessStatusMetrics(p.Name(), p.ConfigName(), ps.Status)
 				}
 			}
@@ -147,8 +168,10 @@ func (pm *ProcessManager) processEvents(ctx context.Context) {
 					return
 				}
 			}
-			if isPS && ps.Status == PtpProcessDown {
-				pm.handleProcessDown(ctx, ev)
+			// Re-check after the blocking forward: the instance may
+			// have been retired while the send was parked.
+			if isPS && ps.Status == PtpProcessDown && pm.findProcess(ev) == p {
+				pm.handleProcessDown(ctx, ev, p)
 			}
 			pm.evalActions(ctx, ev)
 		case stats, ok := <-pm.statsIn:
@@ -311,8 +334,8 @@ func (pm *ProcessManager) evalActions(ctx context.Context, ev event.Event) {
 	}
 }
 
-func (pm *ProcessManager) handleProcessDown(ctx context.Context, ev event.Event) {
-	p := pm.findProcess(ev)
+// handleProcessDown restarts the validated process; p is nil when unmatched.
+func (pm *ProcessManager) handleProcessDown(ctx context.Context, ev event.Event, p process.Process) {
 	if p == nil {
 		glog.V(2).Infof("ProcessManager: process_status down unmatched source=%s cfg=%s iface=%s",
 			ev.Source, ev.CfgName, ev.IFace)
@@ -349,11 +372,11 @@ func (pm *ProcessManager) findProcess(ev event.Event) process.Process {
 	return nil
 }
 
-func sendProcessStatusEvent(ch chan<- event.Event, source event.EventSource, cfgName string, clockType event.ClockType, iface string, status int64) {
+func sendProcessStatusEvent(ch chan<- event.Event, source event.EventSource, cfgName string, clockType event.ClockType, iface string, status int64, generation uint64) {
 	if ch == nil {
 		return
 	}
-	ch <- event.ProcessStatusEvent(source, cfgName, clockType, iface, status)
+	ch <- event.ProcessStatusEventWithGeneration(source, cfgName, clockType, iface, status, generation)
 }
 
 func (pm *ProcessManager) stopAllProcesses() {

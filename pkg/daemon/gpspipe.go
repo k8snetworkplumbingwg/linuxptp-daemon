@@ -41,6 +41,8 @@ type GpsPipe struct {
 	eventCh    chan event.Event
 	state      process.State
 	profile    *ptpv1.PtpProfile
+	// generation distinguishes this instance from superseded ones.
+	generation uint64
 	conditions map[process.Action]process.Condition
 	wg         sync.WaitGroup
 }
@@ -58,6 +60,7 @@ func NewGpsPipeProcess(messageTag string, nodeProfile *ptpv1.PtpProfile, eventCh
 		messageTag: messageTag,
 		profile:    nodeProfile,
 		eventCh:    eventCh,
+		generation: nextProcessGeneration(),
 		conditions: map[process.Action]process.Condition{
 			process.ActionStart: process.OnProcessUp{
 				Source:     event.GPSD,
@@ -107,6 +110,11 @@ func (gp *GpsPipe) Profile() *ptpv1.PtpProfile {
 // ClockType returns the clock type for GpsPipe (always GM).
 func (gp *GpsPipe) ClockType() event.ClockType {
 	return event.GM
+}
+
+// Generation returns the instance generation.
+func (gp *GpsPipe) Generation() uint64 {
+	return gp.generation
 }
 
 // DependentProcesses returns processes that depend on GpsPipe.
@@ -199,7 +207,7 @@ func (gp *GpsPipe) run() {
 				glog.Infof("Process %s exited unexpectedly", gp.name)
 			}
 			gp.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessDown)
+			sendProcessStatusEvent(gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessDown, gp.generation)
 		}()
 
 		gp.execMutex.RLock()
@@ -239,7 +247,7 @@ func (gp *GpsPipe) run() {
 			gp.state = process.Running
 			gp.execMutex.Unlock()
 			gp.ProcessStatus(PtpProcessUp)
-			sendProcessStatusEvent(gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp)
+			sendProcessStatusEvent(gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp, gp.generation)
 		}
 
 		err = cmd.Wait()

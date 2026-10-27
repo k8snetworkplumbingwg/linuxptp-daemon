@@ -344,3 +344,12 @@ func TestSlopeAndTimer(t *testing.T) {
 		assert.Equal(t, tt.expectedSlope, d.Slope(), "Slope")
 	}
 }
+
+// TestDpllConfigGenerationIsUnattributed verifies DPLL status events stay on
+// the unattributed compatibility path.
+func TestDpllConfigGenerationIsUnattributed(t *testing.T) {
+	var cfg dpll.DpllConfig
+	if cfg.Generation() != 0 {
+		t.Fatalf("expected unattributed generation 0, got %d", cfg.Generation())
+	}
+}

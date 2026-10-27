@@ -63,9 +63,11 @@ type GPSD struct {
 	eventCh              chan event.Event
 	// cmdRunner executes an external command; defaults to exec.CommandContext and
 	// can be overridden in tests to inject a fake command.
-	cmdRunner  func(ctx context.Context, name string, args ...string) *exec.Cmd
-	state      process.State
-	profile    *ptpv1.PtpProfile
+	cmdRunner func(ctx context.Context, name string, args ...string) *exec.Cmd
+	state     process.State
+	profile   *ptpv1.PtpProfile
+	// generation distinguishes this instance from superseded ones.
+	generation uint64
 	conditions map[process.Action]process.Condition
 	wg         sync.WaitGroup
 }
@@ -99,6 +101,7 @@ func NewGpsdProcess(serialPort string, gmInterface string, messageTag string, gn
 		eventCh:        eventCh,
 		processConfig:  processCfg,
 		profile:        nodeProfile,
+		generation:     nextProcessGeneration(),
 		conditions:     map[process.Action]process.Condition{},
 	}
 }
@@ -116,6 +119,11 @@ func (g *GPSD) Conditions() map[process.Action]process.Condition {
 // Profile returns the PTP profile associated with the GPSD process.
 func (g *GPSD) Profile() *ptpv1.PtpProfile {
 	return g.profile
+}
+
+// Generation returns the instance generation.
+func (g *GPSD) Generation() uint64 {
+	return g.generation
 }
 
 // SerialPort returns the configured GNSS serial port.
@@ -256,7 +264,7 @@ func (g *GPSD) run() {
 				glog.Infof("Process %s exited unexpectedly", g.name)
 			}
 			g.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessDown)
+			sendProcessStatusEvent(g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessDown, g.generation)
 		}()
 
 		g.execMutex.RLock()
@@ -286,7 +294,7 @@ func (g *GPSD) run() {
 			g.state = process.Running
 			g.execMutex.Unlock()
 			g.ProcessStatus(PtpProcessUp)
-			sendProcessStatusEvent(g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp)
+			sendProcessStatusEvent(g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp, g.generation)
 		}
 
 		err = cmd.Wait()

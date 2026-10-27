@@ -354,8 +354,10 @@ func (d *SelectedSourceData) String() string {
 }
 
 // ProcessStatusData is process up/down. Status is 0 (down) or 1 (up).
+// Generation identifies the emitting instance; 0 is unattributed.
 type ProcessStatusData struct {
-	Status int64
+	Status     int64
+	Generation uint64
 }
 
 func (*ProcessStatusData) eventData() {}
@@ -432,6 +434,12 @@ type Event struct {
 
 // ProcessStatusEvent is a process Up/Down event. status is 0 (down) or 1 (up).
 func ProcessStatusEvent(source EventSource, cfgName string, clockType ClockType, iface string, status int64) Event {
+	return ProcessStatusEventWithGeneration(source, cfgName, clockType, iface, status, 0)
+}
+
+// ProcessStatusEventWithGeneration attributes the event to a process
+// instance generation; 0 is unattributed.
+func ProcessStatusEventWithGeneration(source EventSource, cfgName string, clockType ClockType, iface string, status int64, generation uint64) Event {
 	return Event{
 		Source:     source,
 		IFace:      iface,
@@ -439,7 +447,7 @@ func ProcessStatusEvent(source EventSource, cfgName string, clockType ClockType,
 		ClockType:  clockType,
 		Time:       time.Now().UnixMilli(),
 		WriteToLog: true,
-		Data:       &ProcessStatusData{Status: status},
+		Data:       &ProcessStatusData{Status: status, Generation: generation},
 	}
 }
 

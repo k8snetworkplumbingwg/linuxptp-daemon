@@ -117,7 +117,7 @@ func TestSourceQualificationStartupAndRestart(t *testing.T) {
 	waiter.mu.Lock()
 	waiter.state = process.Dead
 	waiter.mu.Unlock()
-	ct.pm.handleProcessDown(context.Background(), event.ProcessStatusEvent(event.TS2PHC, "ts2phc.0.config", event.TBC, "", PtpProcessDown))
+	ct.pm.handleProcessDown(context.Background(), event.ProcessStatusEvent(event.TS2PHC, "ts2phc.0.config", event.TBC, "", PtpProcessDown), waiter)
 	require.Equal(t, 2, waiter.Starts())
 }
 

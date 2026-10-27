@@ -266,6 +266,11 @@ func (d *DpllConfig) DependentProcesses() []process.Process {
 	return []process.Process{}
 }
 
+// Generation returns 0: DPLL process status events are unattributed.
+func (d *DpllConfig) Generation() uint64 {
+	return 0
+}
+
 // Stopped ... stopped
 func (d *DpllConfig) Stopped() bool {
 	st := d.State()

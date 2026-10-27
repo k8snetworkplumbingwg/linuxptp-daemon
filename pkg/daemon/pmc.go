@@ -34,6 +34,7 @@ func NewPMCProcess(runID int, eventCh chan<- event.Event, clockType event.ClockT
 		clockType:         clockType,
 		waitInterval:      waitInterval,
 		profile:           nodeProfile,
+		generation:        nextProcessGeneration(),
 		getMonitorFn:      pmcPkg.GetPMCMontior,
 		conditions: map[process.Action]process.Condition{
 			process.ActionStart: process.OnProcessUp{
@@ -63,6 +64,8 @@ type PMCProcess struct {
 	messageTag   string
 	eventCh      chan<- event.Event
 	profile      *ptpv1.PtpProfile
+	// generation distinguishes this instance from superseded ones.
+	generation uint64
 
 	getMonitorFn func(string) (*expect.GExpect, <-chan error, error)
 	processState process.State
@@ -103,6 +106,11 @@ func (pmc *PMCProcess) Profile() *ptpv1.PtpProfile {
 // ClockType returns the clock type of PMCProcess.
 func (pmc *PMCProcess) ClockType() event.ClockType {
 	return pmc.clockType
+}
+
+// Generation returns the instance generation.
+func (pmc *PMCProcess) Generation() uint64 {
+	return pmc.generation
 }
 
 // DependentProcesses returns processes that depend on PMCProcess.
@@ -197,11 +205,11 @@ func (pmc *PMCProcess) run() {
 				pmc.setProcessState(process.Dead)
 			}
 			pmc.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown)
+			sendProcessStatusEvent(pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown, pmc.generation)
 		}()
 		pmc.setProcessState(process.Running)
 		pmc.ProcessStatus(PtpProcessUp)
-		sendProcessStatusEvent(pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
+		sendProcessStatusEvent(pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp, pmc.generation)
 		_ = pmc.Monitor()
 	}()
 }

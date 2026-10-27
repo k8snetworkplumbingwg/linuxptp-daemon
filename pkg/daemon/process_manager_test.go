@@ -32,17 +32,18 @@ const (
 )
 
 type stubProcess struct {
-	name      string
-	cfgName   string
-	clockType event.ClockType
-	iface     string
-	state     process.State
-	starts    int
-	stops     int
-	deps      []process.Process
-	conds     map[process.Action]process.Condition
-	profile   *ptpv1.PtpProfile
-	mu        sync.RWMutex
+	name       string
+	cfgName    string
+	clockType  event.ClockType
+	iface      string
+	state      process.State
+	generation uint64
+	starts     int
+	stops      int
+	deps       []process.Process
+	conds      map[process.Action]process.Condition
+	profile    *ptpv1.PtpProfile
+	mu         sync.RWMutex
 }
 
 func (s *stubProcess) Name() string {
@@ -83,6 +84,13 @@ func (s *stubProcess) State() process.State {
 	defer s.mu.RUnlock()
 	return s.state
 }
+
+// SetState updates the state under the mutex used by State.
+func (s *stubProcess) SetState(state process.State) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state = state
+}
 func (s *stubProcess) Profile() *ptpv1.PtpProfile { return s.profile }
 func (s *stubProcess) ClockType() event.ClockType {
 	if s.clockType == "" {
@@ -93,7 +101,8 @@ func (s *stubProcess) ClockType() event.ClockType {
 func (s *stubProcess) DependentProcesses() []process.Process {
 	return s.deps
 }
-func (s *stubProcess) IFace() string { return s.iface }
+func (s *stubProcess) Generation() uint64 { return s.generation }
+func (s *stubProcess) IFace() string      { return s.iface }
 
 func newStubProcess(p process.Process) *stubProcess {
 	if p == nil {
@@ -237,7 +246,37 @@ func (c *ConditionsTester) sendEvent(ev event.Event) {
 }
 
 func (c *ConditionsTester) SendProcessStatus(source event.EventSource, cfgName string, status int64) {
-	c.sendEvent(event.ProcessStatusEvent(source, cfgName, event.OC, "", status))
+	c.SendProcessStatusWithGeneration(source, cfgName, status, 0)
+}
+
+// SendProcessStatusWithGeneration sends a process status event attributed to
+// the process instance stamped with the given generation.
+func (c *ConditionsTester) SendProcessStatusWithGeneration(source event.EventSource, cfgName string, status int64, generation uint64) {
+	c.sendEvent(event.ProcessStatusEventWithGeneration(source, cfgName, event.OC, "", status, generation))
+}
+
+// SyncEventLoop blocks until the processEvents loop has fully handled every
+// event sent before this call: it sends a marker event and waits for it on
+// eventsOut. Events forwarded by the earlier sends are drained and returned.
+// Only usable while StartCM is not running (it consumes eventsOut).
+func (c *ConditionsTester) SyncEventLoop(t *testing.T) []event.Event {
+	t.Helper()
+	const barrier = event.EventSource("eventloop-barrier")
+	c.pm.eventsIn <- event.PluginEvent(barrier, "probe")
+	forwarded := []event.Event{}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case got := <-c.pm.eventsOut:
+			if got.Source == barrier {
+				return forwarded
+			}
+			forwarded = append(forwarded, got)
+		case <-deadline:
+			t.Fatal("timed out waiting for event-loop barrier")
+			return forwarded
+		}
+	}
 }
 
 func (c *ConditionsTester) SendPluginEvent(plugin, eventName string) {
@@ -536,7 +575,14 @@ func TestForwardEvents_Phc2sysDownEmitsOSClockFreerun(t *testing.T) {
 func TestProcessStatusEventsUpdateMetrics(t *testing.T) {
 	const configName = "phc2sys.999.config"
 	ct := NewCondiitonsTester(t, event.BC)
-	ct.AddProcess(&stubProcess{name: event.Phc2SysProcessName, cfgName: configName, state: process.Running})
+	// oldGen identifies a superseded instance that shared this name and config.
+	oldGen := nextProcessGeneration()
+	stub := ct.AddProcess(&stubProcess{
+		name:       event.Phc2SysProcessName,
+		cfgName:    configName,
+		state:      process.Running,
+		generation: nextProcessGeneration(),
+	})
 	ct.StartPM()
 
 	status := ProcessStatus.WithLabelValues(event.Phc2SysProcessName, NodeName, configName)
@@ -546,13 +592,209 @@ func TestProcessStatusEventsUpdateMetrics(t *testing.T) {
 		ProcessRestartCount.DeleteLabelValues(event.Phc2SysProcessName, NodeName, configName)
 	})
 
-	ct.SendProcessStatus(event.PHC2SYS, configName, PtpProcessUp)
-	require.Eventually(t, func() bool { return testutil.ToFloat64(status) == 1 }, time.Second, time.Millisecond)
+	// UP from the running instance sets the gauge and bumps the restart counter.
+	ct.SendProcessStatusWithGeneration(event.PHC2SYS, configName, PtpProcessUp, stub.generation)
+	ct.SyncEventLoop(t)
+	assert.Equal(t, float64(1), testutil.ToFloat64(status))
 	assert.Equal(t, float64(1), testutil.ToFloat64(restarts))
 
-	ct.SendProcessStatus(event.PHC2SYS, configName, PtpProcessDown)
+	// Stale DOWN: a superseded instance's event (mismatched generation)
+	// arrives while this instance is Running. Emitters always send DOWN only
+	// after moving to Dead/Stopped, so this can only be a stale event: the
+	// gauge must stay 1, no restart may happen, and the event must not
+	// reach the clock manager.
+	ct.SendProcessStatusWithGeneration(event.PHC2SYS, configName, PtpProcessDown, oldGen)
+	forwarded := ct.SyncEventLoop(t)
+	assert.Empty(t, forwarded, "stale DOWN must not be forwarded")
+	assert.Equal(t, float64(1), testutil.ToFloat64(status), "stale DOWN must not update the gauge")
+	assert.Equal(t, float64(1), testutil.ToFloat64(restarts))
+	assert.Zero(t, stub.Starts(), "stale DOWN must not restart the process")
+
+	// Legitimate death: the instance is Dead and its DOWN event carries the
+	// current generation, so the gauge drops to 0, the event is forwarded,
+	// and the process is restarted.
+	stub.SetState(process.Dead)
+	ct.SendProcessStatusWithGeneration(event.PHC2SYS, configName, PtpProcessDown, stub.generation)
+	forwarded = ct.SyncEventLoop(t)
+	assert.Len(t, forwarded, 1, "legitimate DOWN must be forwarded to the clock manager")
 	require.Eventually(t, func() bool { return testutil.ToFloat64(status) == 0 }, time.Second, time.Millisecond)
 	assert.Equal(t, float64(1), testutil.ToFloat64(restarts))
+	assert.Equal(t, 1, stub.Starts(), "legitimate DOWN must restart the dead process")
+}
+
+// TestProcessStatusStaleEventFromSupersededInstanceRejected mirrors a profile
+// reapplication: the process list is replaced with instances reusing the same
+// name and config, and a superseded instance's DOWN event arrives after the
+// replacement's UP event.
+func TestProcessStatusStaleEventFromSupersededInstanceRejected(t *testing.T) {
+	const configName = "ptp4l.0.config"
+	origNodeName := NodeName
+	NodeName = "test-node"
+	t.Cleanup(func() { NodeName = origNodeName })
+	t.Cleanup(func() {
+		ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, configName)
+		ProcessRestartCount.DeleteLabelValues(event.Ptp4lProcessName, NodeName, configName)
+	})
+
+	gauge := func() float64 {
+		return testutil.ToFloat64(ProcessStatus.WithLabelValues(event.Ptp4lProcessName, NodeName, configName))
+	}
+	restarts := func() float64 {
+		return testutil.ToFloat64(ProcessRestartCount.WithLabelValues(event.Ptp4lProcessName, NodeName, configName))
+	}
+
+	ct := NewCondiitonsTester(t, event.OC)
+	old := ct.AddProcess(&stubProcess{
+		name:       event.Ptp4lProcessName,
+		cfgName:    configName,
+		state:      process.Running,
+		generation: nextProcessGeneration(),
+	})
+	ct.StartPM()
+
+	// The old instance is up.
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessUp, old.generation)
+	ct.SyncEventLoop(t)
+	require.Equal(t, float64(1), gauge())
+	require.Equal(t, float64(1), restarts())
+
+	// Profile reapply, modeled with a fresh manager whose registry contains
+	// only the replacement — the view the event loop has after
+	// applyNodePTPProfiles replaces the process list. Mutating the live
+	// registry instead would race with the running event loop.
+	ct = NewCondiitonsTester(t, event.OC)
+	replacement := ct.AddProcess(&stubProcess{
+		name:       event.Ptp4lProcessName,
+		cfgName:    configName,
+		state:      process.Running,
+		generation: nextProcessGeneration(),
+	})
+	ct.StartPM()
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessUp, replacement.generation)
+	ct.SyncEventLoop(t)
+	require.Equal(t, float64(2), restarts())
+	assert.Equal(t, float64(1), gauge())
+
+	// The old instance's delayed DOWN, emitted from its run() goroutine after
+	// the replacement's UP, must be dropped entirely: the gauge stays 1, the
+	// replacement is not restarted, and the event is not forwarded.
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessDown, old.generation)
+	forwarded := ct.SyncEventLoop(t)
+	assert.Empty(t, forwarded, "stale DOWN must not be forwarded")
+	assert.Equal(t, float64(1), gauge(), "stale DOWN must not zero the gauge of the running replacement")
+	assert.Zero(t, replacement.Starts(), "stale DOWN must not restart the replacement")
+
+	// A stale UP must not inflate the restart counter either.
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessUp, old.generation)
+	ct.SyncEventLoop(t)
+	assert.Equal(t, float64(2), restarts(), "stale UP must not increment process_restart_count")
+	assert.Equal(t, float64(1), gauge())
+}
+
+// TestProcessStatusDownDoesNotRestartRetiredInstance parks the event loop on
+// the blocking eventsOut forward of an accepted DOWN, retires the validated
+// process with a reapply-style registry swap, and releases the send: the
+// retired instance must not be restarted.
+func TestProcessStatusDownDoesNotRestartRetiredInstance(t *testing.T) {
+	const configName = "ptp4l.0.config"
+	origNodeName := NodeName
+	NodeName = "test-node"
+	t.Cleanup(func() { NodeName = origNodeName })
+	t.Cleanup(func() {
+		ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, configName)
+		ProcessRestartCount.DeleteLabelValues(event.Ptp4lProcessName, NodeName, configName)
+	})
+	gauge := func() float64 {
+		return testutil.ToFloat64(ProcessStatus.WithLabelValues(event.Ptp4lProcessName, NodeName, configName))
+	}
+
+	ct := NewCondiitonsTester(t, event.OC)
+	// A crashed and its DOWN carries the current generation.
+	a := ct.AddProcess(&stubProcess{
+		name:       event.Ptp4lProcessName,
+		cfgName:    configName,
+		state:      process.Dead,
+		generation: nextProcessGeneration(),
+	})
+	ct.StartPM()
+
+	// Seed the gauge to 1 so that observing 0 proves the DOWN was processed:
+	// a missing series also reads 0 through WithLabelValues.
+	ProcessStatus.WithLabelValues(event.Ptp4lProcessName, NodeName, configName).Set(1)
+
+	// Fill eventsOut so the DOWN's forward parks the event loop.
+	for i := 0; i < cap(ct.pm.eventsOut); i++ {
+		ct.pm.eventsOut <- event.PluginEvent("prefill", "probe")
+	}
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessDown, a.generation)
+	// The metric write happens after the lookup and before the blocking
+	// forward: the 1 -> 0 transition proves the lookup finished, and the
+	// full channel parks the loop before the post-forward recheck.
+	require.Eventually(t, func() bool { return gauge() == 0 }, time.Second, time.Millisecond)
+
+	// Reapply while parked: A is retired and a replacement is registered.
+	ct.pm.process = nil
+	ct.AddProcess(&stubProcess{
+		name:       event.Ptp4lProcessName,
+		cfgName:    configName,
+		state:      process.Running,
+		generation: nextProcessGeneration(),
+	})
+
+	// Release the send: the retired A must not be restarted.
+	forwarded := ct.SyncEventLoop(t)
+	assert.Equal(t, float64(0), gauge())
+	assert.Zero(t, a.Starts(), "a DOWN validated before retirement must not restart the retired instance")
+	assert.Len(t, forwarded, cap(ct.pm.eventsOut)+1, "the accepted DOWN is forwarded after the prefill markers")
+}
+
+// TestProcessStatusStampedEventWithoutOwnerIsDropped covers the reapplication
+// gap: the old process list is cleared before replacements are registered,
+// so a stamped event can arrive with no matching process. It must be dropped.
+// Unattributed (generation 0) events keep the compatibility path.
+func TestProcessStatusStampedEventWithoutOwnerIsDropped(t *testing.T) {
+	ct := NewCondiitonsTester(t, event.OC)
+	ct.StartPM()
+
+	ct.SendProcessStatusWithGeneration(event.PHC2SYS, "phc2sys.0.config", PtpProcessDown, nextProcessGeneration())
+	forwarded := ct.SyncEventLoop(t)
+	assert.Empty(t, forwarded, "ownerless stamped DOWN must not be forwarded")
+	assert.Empty(t, ct.pm.eventsOut)
+
+	ct.SendProcessStatus(event.PHC2SYS, "phc2sys.0.config", PtpProcessDown)
+	forwarded = ct.SyncEventLoop(t)
+	assert.Len(t, forwarded, 1, "unattributed DOWN keeps the compatibility path and is forwarded")
+}
+
+// TestProcessStatusStaleUpDoesNotSatisfyStartCondition ensures a stale UP
+// cannot satisfy a dependent process's start condition. The source process
+// is deliberately not Running in the registry so that only the event path
+// (not current-state reconciliation) can satisfy the condition.
+func TestProcessStatusStaleUpDoesNotSatisfyStartCondition(t *testing.T) {
+	const configName = "ptp4l.0.config"
+	ct := NewCondiitonsTester(t, event.OC)
+	ptp4l := ct.AddProcess(&stubProcess{
+		name:       event.Ptp4lProcessName,
+		cfgName:    configName,
+		state:      process.Created,
+		generation: nextProcessGeneration(),
+	})
+	waiter := ct.AddProcess(&stubProcess{
+		name:  "pmc",
+		state: process.Created,
+		conds: map[process.Action]process.Condition{
+			process.ActionStart: process.OnProcessUp{Source: event.PTP4l, ConfigName: configName},
+		},
+	})
+	ct.StartPM()
+
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessUp, nextProcessGeneration())
+	ct.SyncEventLoop(t)
+	assert.Zero(t, waiter.Starts(), "stale UP must not satisfy the start condition")
+
+	ct.SendProcessStatusWithGeneration(event.PTP4l, configName, PtpProcessUp, ptp4l.generation)
+	ct.SyncEventLoop(t)
+	assert.Equal(t, 1, waiter.Starts(), "current-generation UP must satisfy the start condition")
 }
 
 func TestForwardEvents_ProcessStatusDownStoppedNoRestart(t *testing.T) {
@@ -751,7 +993,7 @@ func TestEvalActions_StartOnlyWhenStopped(t *testing.T) {
 			process.ActionStop:  process.OnPluginEvent{EventName: generic.GnssRecoveredEventName},
 		},
 	})
-	chronyd.state = process.Running
+	chronyd.SetState(process.Running)
 	ct.pm.process = append(ct.pm.process, chronyd)
 	ct.StartPM()
 
@@ -829,7 +1071,7 @@ func TestEvalActions_FullFailoverFlow(t *testing.T) {
 	assert.Equal(t, 1, chronyd.starts, "chronyd should be Startd on failover")
 
 	// Simulate phc2sys being stopped
-	phc2sys.state = process.Stopped
+	phc2sys.SetState(process.Stopped)
 
 	// Recovery: start phc2sys + Stop chronyd
 	ct.SendPluginEvent(ntpfailover, generic.GnssRecoveredEventName)

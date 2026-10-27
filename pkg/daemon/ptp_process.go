@@ -39,6 +39,8 @@ type ExecProcess struct {
 	configName string
 	configPath string
 	messageTag string
+	// generation distinguishes this instance from superseded ones.
+	generation uint64
 	logFilters []*logfilter.LogFilter
 	eventCh    chan event.Event
 	stopCh     chan struct{}
@@ -69,6 +71,11 @@ func (p *ExecProcess) Name() string {
 // ConfigName ...
 func (p *ExecProcess) ConfigName() string {
 	return p.configName
+}
+
+// Generation returns the instance generation.
+func (p *ExecProcess) Generation() uint64 {
+	return p.generation
 }
 
 // Conditions returns the action conditions for the ExecProcess.
@@ -415,7 +422,7 @@ func (p *ptpProcess) run() {
 	p.state = process.Running
 	p.execMutex.Unlock()
 	processStatus(p.name, p.messageTag, PtpProcessUp)
-	sendProcessStatusEvent(p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp)
+	sendProcessStatusEvent(p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp, p.generation)
 
 	if p.name == event.Ts2PhcProcessName {
 		p.resetPollCycle()
@@ -448,7 +455,7 @@ func (p *ptpProcess) runCleanup() {
 		glog.Infof("Process %s exited unexpectedly", p.name)
 	}
 	processStatus(p.name, p.messageTag, PtpProcessDown)
-	sendProcessStatusEvent(p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessDown)
+	sendProcessStatusEvent(p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessDown, p.generation)
 	p.updateGMStatusOnProcessDown(p.name)
 }
 
@@ -982,6 +989,7 @@ func newPtpProcess(name, configFile, configPath, socketPath, messageTag string, 
 			configName: configFile,
 			configPath: configPath,
 			messageTag: messageTag,
+			generation: nextProcessGeneration(),
 			logFilters: logfilter.GetLogFilters(name, messageTag, nodeProfile.PtpSettings),
 			eventCh:    dn.processManager.eventsIn,
 		},

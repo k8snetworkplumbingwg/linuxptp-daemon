@@ -71,4 +71,7 @@ type Process interface {
 	ClockType() event.ClockType    // Should go away
 	DependentProcesses() []Process // Should go away
 	SyncInitialState()
+	// Generation uniquely identifies the instance among same-named
+	// ones; 0 is unattributed.
+	Generation() uint64
 }

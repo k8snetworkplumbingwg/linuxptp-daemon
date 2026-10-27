@@ -30,6 +30,7 @@ func (s *stubProc) Profile() *ptpv1.PtpProfile       { return &ptpv1.PtpProfile{
 func (s *stubProc) ClockType() event.ClockType       { return event.OC }
 func (s *stubProc) DependentProcesses() []Process    { return nil }
 func (s *stubProc) SyncInitialState()                {}
+func (s *stubProc) Generation() uint64               { return 0 }
 
 func TestGetCondition_MissingStartIsImmediate(t *testing.T) {
 	p := &stubProc{}
