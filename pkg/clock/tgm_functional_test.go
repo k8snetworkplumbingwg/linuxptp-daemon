@@ -16,11 +16,26 @@ import (
 
 func TestTGMHoldoverAccuracySurvivesOtherEventsAndPMCRetry(t *testing.T) {
 	gm, _, client := newTestGMClock()
+	harness := installPMCHarness(t, gm.pmcWorker)
 	gm.data = []*event.Data{gmData(event.GNSS, event.PTP_FREERUN), gmData(event.Ts2PhcProcessName, event.PTP_FREERUN)}
 	client.SetGMSettingsErr = errors.New("PMC unavailable")
 	desired := fbprotocol.ClockAccuracyFromOffset(2 * time.Microsecond)
 	result := gm.AddEvent(event.Event{Source: event.DPLL, IFace: testTBCIface, Time: 10, Data: &event.DPLLData{State: event.PTP_HOLDOVER, OutOfSpec: true, LeadingSource: true, Offset: utils.ToPtr[int64](2000)}})
 	require.Equal(t, desired, result.ClockAccuracy)
+	gm.AddEvent(harness.next(t))
+	select {
+	case timer := <-harness.timer.created:
+		harness.timer.step(timer.when.Sub(harness.timer.Now()))
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing apply rate timer")
+	}
+	var retryTimer *pmcTestTimer
+	select {
+	case retryTimer = <-harness.timer.created:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing failed apply backoff")
+	}
+	require.Len(t, client.SnapshotSetCalls(), 1)
 	require.NotEqual(t, protocol.ClockClassOutOfSpec, gm.announcedClockClass)
 	client.SetGMSettingsErr = nil
 	for _, incoming := range []event.Event{
@@ -32,17 +47,21 @@ func TestTGMHoldoverAccuracySurvivesOtherEventsAndPMCRetry(t *testing.T) {
 		require.Equal(t, protocol.ClockClassOutOfSpec, result.ClockClass)
 		require.Equal(t, desired, result.ClockAccuracy)
 	}
+	harness.timer.step(retryTimer.when.Sub(harness.timer.Now()))
+	harness.flush(t, gm.AddEvent)
 	calls := client.SnapshotSetCalls()
 	require.Len(t, calls, 2)
 	require.Equal(t, desired, calls[1].GMSettings.ClockQuality.ClockAccuracy)
 	require.Equal(t, desired, gm.announcedClockAccuracy)
 	result = gm.AddEvent(event.Event{Source: event.DPLL, IFace: testTBCIface, Time: 13, Data: &event.DPLLData{State: event.PTP_HOLDOVER, OutOfSpec: true, LeadingSource: true}})
 	require.Equal(t, fbprotocol.ClockAccuracyUnknown, result.ClockAccuracy)
+	harness.flush(t, gm.AddEvent)
 	require.Len(t, client.SnapshotSetCalls(), 3)
 }
 
 func TestTGMFunctionalHoldoverPMCAndClassOnlyIPC(t *testing.T) {
 	gm, rio, client := newTestGMClock()
+	harness := installPMCHarness(t, gm.pmcWorker)
 	gm.data = []*event.Data{gmData(event.GNSS, event.PTP_FREERUN), gmData(event.Ts2PhcProcessName, event.PTP_FREERUN)}
 	client.GMSettingsResult.TimePropertiesDS.Leap61 = true
 	for index, sample := range []struct {
@@ -66,6 +85,7 @@ func TestTGMFunctionalHoldoverPMCAndClassOnlyIPC(t *testing.T) {
 		result := gm.AddEvent(event.Event{Source: event.DPLL, IFace: testTBCIface, CfgName: gm.cfgName, ClockType: event.GM, Time: int64(index + 1), Data: &event.DPLLData{State: sample.state, OutOfSpec: sample.out, Offset: utils.ToPtr(sample.offset), LeadingSource: true, FrequencyTraceable: sample.state == event.PTP_FREERUN}})
 		require.Equal(t, sample.state, result.State)
 		require.Equal(t, sample.class, result.ClockClass)
+		harness.flush(t, gm.AddEvent)
 		calls := client.SnapshotSetCalls()
 		require.Len(t, calls, index+1)
 		settings := calls[index].GMSettings
@@ -98,24 +118,27 @@ func TestTGMAnnouncementRepairsStaleFrequencyTraceability(t *testing.T) {
 	for _, clockClass := range []fbprotocol.ClockClass{fbprotocol.ClockClass6, fbprotocol.ClockClass7, protocol.ClockClassOutOfSpec, protocol.ClockClassFreerun} {
 		t.Run(fmt.Sprintf("class_%d", clockClass), func(t *testing.T) {
 			gm, _, client := newTestGMClock()
+			harness := installPMCHarness(t, gm.pmcWorker)
 			gm.syncState.ClockClass = clockClass
-			announcedClass, announcedAccuracy, err := gm.announceClockClass()
-			require.NoError(t, err)
+			gm.announceClockClassIfChanged(event.Event{}, gm.syncState)
+			harness.flush(t, gm.AddEvent)
 			calls := client.SnapshotSetCalls()
 			require.Len(t, calls, 1)
-			require.Equal(t, clockClass, announcedClass)
-			require.Equal(t, calls[0].GMSettings.ClockQuality.ClockAccuracy, announcedAccuracy)
+			require.Equal(t, clockClass, gm.announcedClockClass)
+			require.Equal(t, calls[0].GMSettings.ClockQuality.ClockAccuracy, gm.announcedClockAccuracy)
 			client.GMSettingsResult = *calls[0].GMSettings
 			client.GMSettingsResult.TimePropertiesDS.FrequencyTraceable = clockClass == protocol.ClockClassFreerun
-			_, _, err = gm.announceClockClass()
-			require.NoError(t, err)
+			harness.timer.step(31 * time.Second)
+			gm.announceClockClassIfChanged(event.Event{}, gm.syncState)
+			harness.flush(t, gm.AddEvent)
 			calls = client.SnapshotSetCalls()
 			require.Len(t, calls, 2)
 			require.Equal(t, clockClass, calls[1].GMSettings.ClockQuality.ClockClass)
 			require.Equal(t, clockClass != protocol.ClockClassFreerun, calls[1].GMSettings.TimePropertiesDS.FrequencyTraceable)
 			client.GMSettingsResult = *calls[1].GMSettings
-			_, _, err = gm.announceClockClass()
-			require.NoError(t, err)
+			harness.timer.step(31 * time.Second)
+			gm.announceClockClassIfChanged(event.Event{}, gm.syncState)
+			harness.flush(t, gm.AddEvent)
 			require.Len(t, client.SnapshotSetCalls(), 2)
 		})
 	}
