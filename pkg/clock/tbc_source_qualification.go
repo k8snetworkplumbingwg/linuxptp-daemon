@@ -119,7 +119,7 @@ func (c *TBC) EndSourceRun(generation uint64) (string, func()) {
 		return "", nil
 	}
 	qlf.resetGeneration()
-	c.pmcWorker.reset()
+	c.pmcWorker.resetFetchedWork()
 	c.pmcPending = nil
 	c.announceToken = nextAnnounceToken()
 	c.evaluateState()
@@ -219,7 +219,7 @@ func (c *TBC) ObserveSource(ev event.Event, observation *event.PTPSourceObservat
 		c.leadingClockData.clockID = observation.ClockID
 	}
 	if !result.Qualified {
-		c.pmcWorker.reset()
+		c.pmcWorker.resetFetchedWork()
 		c.pmcPending = nil
 		c.announceToken = nextAnnounceToken()
 	}
