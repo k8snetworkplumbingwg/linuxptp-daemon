@@ -100,6 +100,7 @@ type DpllConfig struct {
 	state                  event.PTPState
 	processState           process.State
 	holdoverEstimate       int64
+	rawPhaseOffset         int64
 	closing                bool
 	sourceLost             bool
 	processConfig          config.ProcessConfig
@@ -174,9 +175,11 @@ func (d *DpllConfig) PTPState() event.PTPState {
 func (d *DpllConfig) SetPhaseOffset(phaseOffset int64) {
 	d.Lock()
 	defer d.Unlock()
-	d.phaseOffset = phaseOffsetNanos(phaseOffset)
+	d.rawPhaseOffset = phaseOffsetNanos(phaseOffset)
+	if !d.modeledHoldover() || d.getDpllState() != DPLL_HOLDOVER {
+		d.phaseOffset = d.rawPhaseOffset
+	}
 }
-
 func phaseOffsetNanos(offset int64) int64 {
 	return int64(math.Round(float64(offset / nl.DpllPhaseOffsetDivider / 1000)))
 }
@@ -306,14 +309,6 @@ func (d *DpllConfig) ExitCh() chan struct{} {
 	return d.stopCh
 }
 
-// hasGNSSSAsSource returns whether or not DPLL has GNSS as a source
-func (d *DpllConfig) hasGNSSAsSource() bool {
-	if d.dependsOn[0] == event.GNSS {
-		return true
-	}
-	return false
-}
-
 // hasPPSAsSource returns whether or not DPLL has PPS as a source
 func (d *DpllConfig) hasPPSAsSource() bool {
 	return d.dependsOn[0] == event.PPS
@@ -326,7 +321,12 @@ func (d *DpllConfig) hasPTPAsSource() bool {
 
 // hasLeadingSource returns whether or not DPLL is a leading source
 func (d *DpllConfig) hasLeadingSource() bool {
-	return d.hasPTPAsSource() || d.hasGNSSAsSource()
+	switch d.dependsOn[0] {
+	case event.GNSS, event.PTP4l:
+		return true
+	default:
+		return false
+	}
 }
 
 // IFace returns the network interface associated with DpllConfig.
@@ -485,6 +485,7 @@ func NewDpll(clockId uint64, localMaxHoldoverOffSet, localHoldoverTimeout, maxIn
 		apiType:                  apiType,
 		phaseOffsetPinFilter:     phaseOffsetPinFilter,
 		phaseOffset:              FaultyPhaseOffset,
+		rawPhaseOffset:           FaultyPhaseOffset,
 		inSyncConditionThreshold: inSyncConditionTh,
 		inSyncConditionTimes:     inSyncConditionTimes,
 		flags:                    dpllFlags,
@@ -552,6 +553,7 @@ func (d *DpllConfig) ActivePhaseOffsetPin(pin *nl.PinInfo) (int, bool) {
 // nlUpdateState updates DPLL state in the DpllConfig structure.
 func (d *DpllConfig) nlUpdateState(devices []*nl.DoDeviceGetReply, pins []*nl.PinInfo) bool {
 	valid := false
+	previousStatus := d.getDpllState()
 
 	for _, reply := range devices {
 		if reply.ClockID == d.clockId {
@@ -586,9 +588,17 @@ func (d *DpllConfig) nlUpdateState(devices []*nl.DoDeviceGetReply, pins []*nl.Pi
 			}
 		}
 	}
+	if d.modeledHoldover() && previousStatus != d.getDpllState() &&
+		(previousStatus == DPLL_HOLDOVER || d.getDpllState() == DPLL_HOLDOVER) {
+		d.rawPhaseOffset = FaultyPhaseOffset
+		d.phaseOffset = FaultyPhaseOffset
+	}
 	for _, pin := range pins {
 		if index, ok := d.ActivePhaseOffsetPin(pin); ok {
-			d.phaseOffset = phaseOffsetNanos(pin.ParentDevice[index].PhaseOffset)
+			d.rawPhaseOffset = phaseOffsetNanos(pin.ParentDevice[index].PhaseOffset)
+			if !d.modeledHoldover() || d.getDpllState() != DPLL_HOLDOVER {
+				d.phaseOffset = d.rawPhaseOffset
+			}
 			glog.Info("setting phase offset to ", d.phaseOffset, " ns for clock id ", d.clockId, " iface ", d.iface)
 			valid = true
 		}
@@ -800,9 +810,8 @@ func (d *DpllConfig) MonitorDpll() {
 	}
 }
 
-// tgmHoldover identifies the GNSS-leading clocks with a usable phase estimate.
-func (d *DpllConfig) tgmHoldover() bool {
-	return d.processConfig.ClockType == event.GM && d.hasGNSSAsSource() && !d.hasFlag(FlagNoPhaseOffset)
+func (d *DpllConfig) modeledHoldover() bool {
+	return !d.hasFlag(FlagNoPhaseOffset)
 }
 
 // stateDecision updates timing state with the DPLL mutex held.
@@ -823,23 +832,23 @@ func (d *DpllConfig) stateDecision() {
 			d.state = event.PTP_FREERUN
 			d.phaseOffset = FaultyPhaseOffset
 			glog.Infof("non-leading DPLL %s is in holdover, reporting FREERUN", d.iface)
-		case (!d.inSpec && (!d.tgmHoldover() || d.state != event.PTP_HOLDOVER)) ||
-			(d.tgmHoldover() && d.LocalHoldoverTimeout == 0) ||
-			(d.hasPTPAsSource() && math.Abs(float64(d.phaseOffset)) > float64(d.LocalMaxHoldoverOffSet)):
+		case (!d.inSpec && (!d.modeledHoldover() || d.state != event.PTP_HOLDOVER)) ||
+			(d.modeledHoldover() && d.LocalHoldoverTimeout == 0) ||
+			(!d.modeledHoldover() && d.hasPTPAsSource() && math.Abs(float64(d.phaseOffset)) > float64(d.LocalMaxHoldoverOffSet)):
 			glog.Infof("leading DPLL %s holdover out of spec (inSpec=%v, offset=%d, max=%d), state is FREERUN",
 				d.iface, d.inSpec, d.phaseOffset, d.LocalMaxHoldoverOffSet)
 			d.state = event.PTP_FREERUN
 			d.phaseOffset = FaultyPhaseOffset
 			d.sourceLost = true
-		case d.holdoverStop == nil && !d.closing:
+		case d.holdoverStop == nil && !d.closing && d.processState != process.Stopping && d.processState != process.Stopped && d.processState != process.Dead:
 			stop := make(chan struct{})
 			d.holdoverStop = stop
 			d.state = event.PTP_HOLDOVER
-			d.holdoverEstimate = d.phaseOffset
+			d.holdoverEstimate = 0
 			glog.Infof("starting holdover (%s)", d.iface)
 			d.workers.Go(func() { d.holdover(stop) })
 		}
-		if d.tgmHoldover() && d.state == event.PTP_HOLDOVER {
+		if d.modeledHoldover() && d.state == event.PTP_HOLDOVER {
 			d.sourceLost = true
 			d.phaseOffset = d.holdoverEstimate
 		}
@@ -989,7 +998,7 @@ func (d *DpllConfig) holdover(stop <-chan struct{}) {
 				d.Unlock()
 				return
 			}
-			if d.tgmHoldover() && d.LocalHoldoverTimeout != 0 {
+			if d.modeledHoldover() && d.LocalHoldoverTimeout != 0 {
 				d.Unlock()
 				if d.advanceHoldover(stop, time.Since(start)) {
 					return
@@ -1009,48 +1018,62 @@ func (d *DpllConfig) holdover(stop <-chan struct{}) {
 // advanceHoldover updates and reports one holdover sample.
 // It returns true when the caller should stop the holdover loop, or false to continue.
 func (d *DpllConfig) advanceHoldover(stop <-chan struct{}, elapsed time.Duration) bool {
+	return d.advanceHoldoverSample(stop, elapsed, nil)
+}
+
+func (d *DpllConfig) advanceHoldoverSample(stop <-chan struct{}, elapsed time.Duration, usableMeasurement *int64) bool {
 	d.RLock()
-	active := d.holdoverStop == stop && d.processConfig.ProfileGeneration.Active()
+	active := stop != nil && d.holdoverStop == stop && d.processConfig.ProfileGeneration.Active()
 	d.RUnlock()
 	if !active {
 		return true
 	}
-	offset, err := d.holdoverModel.Estimate(elapsed)
+	if d.modeledHoldover() && d.LocalHoldoverTimeout == 0 {
+		d.Lock()
+		defer d.Unlock()
+		if d.holdoverStop != stop || !d.processConfig.ProfileGeneration.Active() {
+			return true
+		}
+		d.expireHoldover()
+		return true
+	}
+	offset, err := d.holdoverOffset(elapsed, usableMeasurement)
 	d.Lock()
 	defer d.Unlock()
-	// Relock (and even a new holdover) can occur during the estimate.
 	if d.holdoverStop != stop || !d.processConfig.ProfileGeneration.Active() {
 		return true
 	}
-	if err != nil || offset < 0 {
+	if err != nil || (usableMeasurement == nil && offset < 0) {
 		d.expireHoldover()
 		return true
 	}
 	d.phaseOffset = offset
 	glog.Infof("(%s) time since holdover start %f, offset %d nanosecond", d.iface, elapsed.Seconds(), d.phaseOffset)
-	if d.tgmHoldover() {
-		if uint64(offset) > d.LocalMaxHoldoverOffSet {
+	if d.modeledHoldover() {
+		magnitude := uint64(offset)
+		if offset < 0 {
+			magnitude = uint64(-(offset + 1)) + 1
+		}
+		if magnitude > d.LocalMaxHoldoverOffSet {
 			d.expireHoldover()
 			return true
 		}
 		d.holdoverEstimate = offset
-		d.inSpec = d.inSpec && uint64(offset) <= d.MaxInSpecOffset && elapsed.Seconds() <= float64(d.LocalHoldoverTimeout)
+		d.inSpec = d.inSpec && magnitude <= d.MaxInSpecOffset && elapsed.Seconds() <= float64(d.LocalHoldoverTimeout)
 		d.state = event.PTP_HOLDOVER
-	} else if d.hasGNSSAsSource() {
-		if !d.frequencyTraceable && !d.isInSpecOffsetInRange() {
-			d.expireHoldover()
-			return true
-		}
 	} else {
-		if !d.isInSpecOffsetInRange() {
-			d.inSpec = false
-		}
 		d.state = event.PTP_HOLDOVER
 	}
 	d.sendDpllEvent()
 	return false
 }
 
+func (d *DpllConfig) holdoverOffset(elapsed time.Duration, usableMeasurement *int64) (int64, error) {
+	if usableMeasurement != nil {
+		return *usableMeasurement, nil
+	}
+	return d.holdoverModel.Estimate(elapsed)
+}
 func (d *DpllConfig) isMaxHoldoverOffsetInRange() bool {
 	if d.hasFlag(FlagNoPhaseOffset) {
 		// Special case when the DPLL has no reported phase offset
