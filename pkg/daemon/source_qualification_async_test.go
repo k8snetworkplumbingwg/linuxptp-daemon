@@ -87,6 +87,7 @@ func TestSourceForwardingUsesConfiguredClockID(t *testing.T) {
 	p, _ := newSourceTestProcess(t)
 	p.eventCh = make(chan event.Event, 1)
 	p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleSlave})
+	require.Len(t, p.eventCh, 1, "missing source observation")
 	observation := (<-p.eventCh).Data.(*event.PTPSourceObservation)
 	clockID, err := p.getPTPClockID()
 	require.NoError(t, err)

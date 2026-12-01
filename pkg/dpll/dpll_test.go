@@ -209,6 +209,11 @@ func testDpllConfigGNSS(t *testing.T) {
 		}
 	}
 	for index, tt := range getTestData(event.GNSS, 2) {
+		// The ticker and timeout can both publish before the next notification.
+		synctest.Wait()
+		for len(eventChannel) > 0 {
+			<-eventChannel
+		}
 		d.SetSourceLost(tt.sourceLost)
 		d.SetPhaseOffset(tt.expectedPhaseOffset)
 		if index == 2 {
