@@ -1,6 +1,7 @@
 package event
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -186,16 +187,14 @@ func (d *OffsetData) String() string {
 }
 
 // PTPSourceObservation is a fresh upstream PTP fact, before offset averaging.
-// Event identifies the local contributor, config and physical interface. Reply
-// must be buffered (capacity one); it lets the scanner apply hardware changes
-// after clock evaluation, without running hardware I/O under the manager lock.
+// Event identifies the local contributor, config and physical interface.
 type PTPSourceObservation struct {
 	Generation uint64
 	PortRole   *parserconstants.PTPPortRole
 	Offset     float64
 	ServoState string
 	SourceLost bool
-	Reply      chan SourceQualification
+	ClockID    string
 }
 
 func (*PTPSourceObservation) eventData() {}
@@ -215,6 +214,17 @@ type SourceQualification struct {
 	IFace      string
 	Generation uint64
 	utils.QualificationResult
+}
+
+// ProcessUpdate delivers a clock decision to the process named by Event.Source and CfgName.
+type ProcessUpdate struct {
+	SourceQualification
+}
+
+func (*ProcessUpdate) eventData() {}
+
+func (d *ProcessUpdate) String() string {
+	return fmt.Sprintf("source qualification generation=%d qualified=%t", d.Generation, d.Qualified)
 }
 
 // DPLLData is a DPLL status sample. Offset/PhaseStatus/FrequencyStatus are nil when FlagNo* is set.
@@ -428,6 +438,51 @@ type Event struct {
 	WriteToLog bool
 	Reset      bool      // reset data on ptp deletes or process died
 	Data       EventData // typed payload, or nil for reset events
+
+	ApplyGeneration uint64 `json:"-"`
+}
+
+// Apply is the immutable identity and cancellation scope captured by producers.
+type Apply struct {
+	Generation uint64
+	Context    context.Context
+}
+
+// ID returns zero for standalone producers without an apply scope.
+func (a *Apply) ID() uint64 {
+	if a == nil {
+		return 0
+	}
+	return a.Generation
+}
+
+// Accepts rejects facts from a different or retired apply.
+func (a *Apply) Accepts(generation uint64) bool {
+	return generation == a.ID() && a.Active()
+}
+
+// Active reports whether the scope still admits work.
+func (a *Apply) Active() bool { return a == nil || a.Context.Err() == nil }
+
+// Stamp attaches the captured identity without changing delivery policy.
+func (a *Apply) Stamp(ev Event) Event {
+	ev.ApplyGeneration = a.ID()
+	return ev
+}
+
+// Send lets retirement release blocking publishers, including process footers.
+func (a *Apply) Send(ch chan<- Event, ev Event) {
+	if ch == nil || !a.Active() {
+		return
+	}
+	var done <-chan struct{}
+	if a != nil {
+		done = a.Context.Done()
+	}
+	select {
+	case ch <- a.Stamp(ev):
+	case <-done:
+	}
 }
 
 // ProcessStatusEvent is a process Up/Down event. status is 0 (down) or 1 (up).

@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
@@ -52,6 +54,65 @@ func (c *blockingStartCmd) Signal(sig os.Signal) error {
 }
 
 func (c *blockingStartCmd) Clone() ProcessCmd { return c }
+
+type stopSignalCmd struct {
+	*MockCmd
+	ignoreTerm bool
+	signals    chan os.Signal
+}
+
+func (c *stopSignalCmd) Clone() ProcessCmd { return c }
+
+func (c *stopSignalCmd) Signal(sig os.Signal) error {
+	select {
+	case <-c.waitCh:
+		return os.ErrProcessDone
+	default:
+	}
+	c.signals <- sig
+	if c.ignoreTerm && sig == syscall.SIGTERM {
+		return nil
+	}
+	return c.MockCmd.Signal(sig)
+}
+
+func TestPtpProcessStopEscalation(t *testing.T) {
+	for name, ignoreTerm := range map[string]bool{"graceful": false, "stubborn": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cmd := &stopSignalCmd{MockCmd: NewMockCmd(), ignoreTerm: ignoreTerm, signals: make(chan os.Signal, 2)}
+				defer cmd.MockCmd.Signal(syscall.SIGKILL)
+				events := make(chan event.Event, 2)
+				p := newTestPtpProcess(cmd, events)
+				require.NoError(t, p.Start(context.Background()))
+				waitProcessStatus(t, events, PtpProcessUp)
+
+				start := time.Now()
+				stopped := make(chan struct{})
+				go func() { stopAndWait(p); close(stopped) }()
+				require.Equal(t, syscall.SIGTERM, <-cmd.signals)
+				if ignoreTerm {
+					select {
+					case sig := <-cmd.signals:
+						require.Equal(t, syscall.SIGKILL, sig)
+					case <-time.After(3 * time.Second):
+						t.Fatal("child still running after stop grace period")
+					}
+				}
+				<-stopped
+				require.Equal(t, process.Stopped, p.State())
+				if ignoreTerm {
+					require.Equal(t, 2*time.Second, time.Since(start))
+				} else {
+					require.Zero(t, time.Since(start), "graceful exit should not wait for the timer")
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				require.Empty(t, cmd.signals)
+			})
+		})
+	}
+}
 
 const (
 	ptp4lConfig = "ptp4l.0.config"
@@ -110,6 +171,28 @@ func TestPtpProcessStartGates(t *testing.T) {
 	err := p.Start(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is stopping")
+}
+
+func TestPtpProcessRetirementJoinsBlockedFooter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		events := make(chan event.Event, 1)
+		p := newTestPtpProcess(NewMockCmd(), events)
+		p.apply = &event.Apply{Generation: 5, Context: ctx}
+		require.NoError(t, p.Start(ctx))
+		require.Equal(t, p.apply.ID(), (<-events).ApplyGeneration)
+		events <- event.Event{} // full when the footer tries to send its down event
+		require.NoError(t, p.Stop())
+		synctest.Wait()
+		select {
+		case <-p.runDone:
+			t.Fatal("completion did not include the blocked footer")
+		default:
+		}
+		cancel()
+		<-p.runDone
+	})
 }
 
 func TestPtpProcessStartStopRestart(t *testing.T) {
@@ -246,6 +329,30 @@ func TestGpsdStartStopRestart(t *testing.T) {
 	}
 	require.NoError(t, g.Stop())
 	waitProcessState(t, g, process.Stopped)
+}
+
+func TestGpsdStopBlocksRestartUntilMonitorExits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, releaseMonitor := context.WithCancel(context.Background())
+		defer releaseMonitor()
+		events := make(chan event.Event, 2)
+		g := NewTestGpsdProcess("", "", "", events, NewMockCmd())
+		g.setState(process.Dead)         // Restart the child while reusing the existing monitor.
+		g.wg.Go(func() { <-ctx.Done() }) // Hold the monitor in cleanup.
+		require.NoError(t, g.Start(context.Background()))
+		waitProcessStatus(t, events, PtpProcessUp)
+
+		stopped := make(chan error, 1)
+		go func() { stopped <- g.Stop() }()
+		waitProcessStatus(t, events, PtpProcessDown)
+		synctest.Wait()
+		require.Equal(t, process.Stopping, g.State())
+		require.ErrorContains(t, g.Start(context.Background()), "is stopping")
+
+		releaseMonitor()
+		require.NoError(t, <-stopped)
+		require.Equal(t, process.Stopped, g.State())
+	})
 }
 
 func TestGpsdStartGates(t *testing.T) {

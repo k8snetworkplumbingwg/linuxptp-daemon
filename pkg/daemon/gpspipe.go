@@ -39,6 +39,7 @@ type GpsPipe struct {
 	stopped    bool
 	messageTag string
 	eventCh    chan event.Event
+	apply      *event.Apply
 	state      process.State
 	profile    *ptpv1.PtpProfile
 	conditions map[process.Action]process.Condition
@@ -144,17 +145,16 @@ func (gp *GpsPipe) Stop() error {
 	if stopCh != nil {
 		close(stopCh)
 	}
-	if cmd != nil {
+	var signalErr error
+	if st == process.Running && cmd != nil {
 		glog.Infof("Sending TERM to (%s) PID: %d", gp.name, cmd.Pid())
-		signalErr := cmd.Signal(syscall.SIGTERM)
+		signalErr = terminateChild(gp.name, cmd)
 		if signalErr != nil {
-			err := fmt.Errorf("failed to send term signal to named pipe: %s", GPSPIPE_SERIALPORT)
-			glog.Error(err)
-			return err
+			signalErr = fmt.Errorf("failed to send term signal to gpspipe: %w", signalErr)
 		}
 	}
 	gp.wg.Wait()
-	return nil
+	return signalErr
 }
 
 // Start starts the GpsPipe process.
@@ -175,6 +175,7 @@ func (gp *GpsPipe) Start(_ context.Context) error {
 		gp.cmd = gp.cmd.Clone()
 	}
 	gp.state = process.Starting
+	gp.wg.Add(1)
 	gp.execMutex.Unlock()
 
 	gp.run()
@@ -187,7 +188,6 @@ func (gp *GpsPipe) ProcessStatus(status int64) {
 }
 
 func (gp *GpsPipe) run() {
-	gp.wg.Add(1)
 	go func() {
 		defer gp.wg.Done()
 		defer func() {
@@ -199,7 +199,7 @@ func (gp *GpsPipe) run() {
 				glog.Infof("Process %s exited unexpectedly", gp.name)
 			}
 			gp.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessDown)
+			sendProcessStatusEvent(gp.apply, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessDown)
 		}()
 
 		gp.execMutex.RLock()
@@ -226,21 +226,22 @@ func (gp *GpsPipe) run() {
 		glog.Infof("%s cmd: %s", gp.Name(), gp.cmdLine)
 		cmd.SetStderr(os.Stderr)
 
+		// Startup and Stop compete to own the gpspipe child.
+		gp.execMutex.Lock()
+		if gp.state == process.Stopping || !gp.apply.Active() {
+			gp.execMutex.Unlock()
+			return
+		}
 		err := cmd.Start()
 		if err != nil {
+			gp.execMutex.Unlock()
 			glog.Errorf("CmdRun() error starting %s: %v", gp.Name(), err)
 			return
 		}
-		gp.execMutex.Lock()
-		if gp.state == process.Stopping {
-			gp.execMutex.Unlock()
-			_ = cmd.Signal(syscall.SIGTERM)
-		} else {
-			gp.state = process.Running
-			gp.execMutex.Unlock()
-			gp.ProcessStatus(PtpProcessUp)
-			sendProcessStatusEvent(gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp)
-		}
+		gp.state = process.Running
+		gp.execMutex.Unlock()
+		gp.ProcessStatus(PtpProcessUp)
+		sendProcessStatusEvent(gp.apply, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp)
 
 		err = cmd.Wait()
 		if err != nil {

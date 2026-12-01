@@ -1348,11 +1348,13 @@ func TestSyncEIPCIntegration(t *testing.T) {
 	assert.True(t, foundSyncEFreerun, "expected synce_state EEC_FREERUN on socket")
 }
 
-func TestApplyingSkipsTBCEvents(t *testing.T) {
+func TestApplyingAcceptsCurrentDPLLEvidence(t *testing.T) {
 	const cfg = "ptp4l.0.config"
 
 	eChannel := make(chan event.Event, 10)
 	em := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
+	apply := &event.Apply{Generation: 2, Context: context.Background()}
+	em.SetApply(apply)
 
 	pmcMock := &pmc.MockClient{}
 	tbcClk, err := clock.NewTBC(testBCCfgPTP4l, leap.GetUtcOffset, pmcMock, "ptp4.1.config")
@@ -1363,12 +1365,8 @@ func TestApplyingSkipsTBCEvents(t *testing.T) {
 	clk := em.GetClock(cfg)
 	require.NotNil(t, clk)
 
-	// Set applying BEFORE starting ProcessEvents
 	em.SetApplying(true)
-	startEventProcessor(t, em)
-
-	// Send a DPLL event that would normally be processed
-	eChannel <- event.Event{
+	dpll := event.Event{
 		Source: event.DPLL, IFace: "ens1f0", CfgName: cfg, ClockType: event.TBC,
 		Time: time.Now().UnixMilli(), WriteToLog: true,
 		Data: &event.DPLLData{
@@ -1377,29 +1375,8 @@ func TestApplyingSkipsTBCEvents(t *testing.T) {
 			LeadingSource: true,
 		},
 	}
-	time.Sleep(200 * time.Millisecond)
-
-	// Clock class should remain 0 (uninitialized) — event was skipped
-	assert.Equal(t, fbprotocol.ClockClass(0), clk.ClockClass(),
-		"TBC events must be skipped while applying")
-
-	// Clear applying and send the same event — now it should be processed
-	em.SetApplying(false)
-	eChannel <- event.Event{
-		Source: event.DPLL, IFace: "ens1f0", CfgName: cfg, ClockType: event.TBC,
-		Time: time.Now().UnixMilli(), WriteToLog: true,
-		Data: &event.DPLLData{
-			State:         event.PTP_LOCKED,
-			Offset:        utils.ToPtr[int64](5),
-			LeadingSource: true,
-		},
-	}
-	time.Sleep(200 * time.Millisecond)
-
-	// Now the clock should have processed the event (clock class may still be uninitialized
-	// but the internal data should have been populated)
-	clkInternal := em.GetClock(cfg)
-	assert.NotNil(t, clkInternal, "clock should still be registered")
-
-	time.Sleep(50 * time.Millisecond)
+	em.ProcessEvent(apply.Stamp(dpll))
+	require.NotEmpty(t, clk.GetData(event.DPLL).Details)
+	em.ProcessEvent(event.Event{ApplyGeneration: 1, Source: event.TS2PHC, CfgName: "ts2phc.0.config", Reset: true})
+	require.NotEmpty(t, clk.GetData(event.DPLL).Details, "a stale reset cannot erase new DPLL evidence")
 }

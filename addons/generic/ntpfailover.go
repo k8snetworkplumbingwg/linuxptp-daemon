@@ -22,6 +22,7 @@ const (
 type ntpFailoverPluginData struct {
 	gnssFailover    bool
 	eventChannel    chan<- event.Event
+	apply           *event.Apply
 	pcfsmState      int
 	pcfsmMutex      sync.Mutex
 	ts2phcTolerance time.Duration
@@ -84,9 +85,7 @@ func onPTPConfigChangeNtpFailover(data *interface{}, nodeProfile *ptpv1.PtpProfi
 }
 
 func (pd *ntpFailoverPluginData) emitEvent(eventName string) {
-	if pd.eventChannel != nil {
-		pd.eventChannel <- event.PluginEvent("ntpfailover", eventName)
-	}
+	pd.apply.Send(pd.eventChannel, event.PluginEvent("ntpfailover", eventName))
 }
 
 func processLogNtpFailover(data *interface{}, pname string, log string) string {
@@ -150,11 +149,14 @@ func processLogNtpFailover(data *interface{}, pname string, log string) string {
 	return ret
 }
 
-func setEventChannelNtpFailover(data *interface{}, ch chan<- event.Event) {
+// Bound only after the preceding apply's log scanners have finished.
+func setEventChannelNtpFailover(data *interface{}, ch chan<- event.Event, apply *event.Apply) {
 	if data != nil {
 		_data := *data
 		var pluginData = _data.(*ntpFailoverPluginData)
 		pluginData.eventChannel = ch
+		pluginData.apply = apply
+		pluginData.pcfsmState = pcsmsStartupDefault
 	}
 }
 

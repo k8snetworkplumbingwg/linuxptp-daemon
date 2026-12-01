@@ -3,6 +3,7 @@ package daemon
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -135,6 +136,13 @@ type Daemon struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 
+	applyMu        sync.Mutex // profile apply, HardwareConfig updates and shutdown share hardware
+	apply          *event.Apply
+	cancelApply    context.CancelFunc
+	nextApply      uint64
+	retiring       <-chan struct{}
+	hwUpdateFailed bool
+
 	hwconfigs   *[]ptpv1.HwConfig
 	hwconfigsMu sync.Mutex // protects hwconfigs from concurrent GPSD goroutine writes
 
@@ -165,7 +173,32 @@ type Daemon struct {
 // into the running daemon. The daemon forwards the update to its
 // HardwareConfigManager which resolves and caches DPLL/sysfs commands.
 func (dn *Daemon) UpdateHardwareConfig(hwConfigs []ptpv2alpha1.HardwareConfig) error {
-	return dn.hardwareConfigManager.UpdateHardwareConfig(hwConfigs)
+	// HardwareConfig changes must wait for the same old writers as a PTP apply.
+	dn.applyMu.Lock()
+	defer dn.applyMu.Unlock()
+	if err := dn.ctx.Err(); err != nil {
+		return err
+	}
+	dn.hwUpdateFailed = true
+	if err := dn.retireProfile(); err != nil {
+		return err
+	}
+	if len(hwConfigs) != 0 {
+		// Clock-chain resolution cannot depend on a PTP apply that this update blocks.
+		profiles := dn.ptpUpdate.profilesSnapshot()
+		if err := dn.interfaceResolver.Refresh(); err != nil {
+			glog.Warningf("Failed to refresh interface resolver for PTP profiles, name resolution may use stale data: %v", err)
+		}
+		for i := range profiles {
+			dn.interfaceResolver.ResolveProfileInterfaces(&profiles[i])
+		}
+		dn.hardwareConfigManager.SetPtpConfig(&ptpv1.PtpConfig{Spec: ptpv1.PtpConfigSpec{Profile: profiles}})
+	}
+	if err := dn.hardwareConfigManager.UpdateHardwareConfig(hwConfigs); err != nil {
+		return err
+	}
+	dn.hwUpdateFailed = false
+	return nil
 }
 
 // SetGNSSStatusChangedHandler installs a callback for GNSS match status updates.
@@ -295,6 +328,7 @@ func New(
 	ctx, cancel := context.WithCancel(context.Background())
 	cache := ipc.NewCache(100)
 	clockManager := clockmgr.Init(nodeName, handlerEvents, Offset, ClockState, ClockClassMetrics, cache)
+	clockManager.SetProcessUpdateChannel(eventChannel)
 	pm := &ProcessManager{
 		process:   nil,
 		eventsIn:  eventChannel,
@@ -440,7 +474,14 @@ func (dn *Daemon) Run(ctx context.Context) {
 			glog.Errorf("fsnotify watcher error: %v", err)
 		case <-dn.stopCh:
 			dn.cancel()
-			dn.processManager.stopAllProcesses()
+			// Shutdown and the HardwareConfig controller share hardware ownership.
+			dn.applyMu.Lock()
+			if err := dn.retireProfile(); err != nil {
+				glog.Error(err)
+				<-dn.retiring // Unlike a reload, shutdown must join the cleanup before returning.
+				dn.retiring = nil
+			}
+			dn.applyMu.Unlock()
 			glog.Infof("linuxPTP stop signal received, existing..")
 			return
 		}
@@ -644,30 +685,74 @@ func processShouldRun(profile *ptpv1.PtpProfile, processName string) bool {
 	return false
 }
 
-func (dn *Daemon) applyNodePTPProfiles() error {
-	dn.readyTracker.setConfig(false)
+const profileShutdownGrace = 30 * time.Second
 
-	glog.Infof("in applyNodePTPProfiles - starting to apply %d node profiles", len(dn.ptpUpdate.NodeProfiles))
-
-	// Suppress T-BC FSM updates during teardown/restart so in-flight DPLL
-	// events after ts2phc Reset cannot emit LOCKED→HOLDOVER / T-BC-STATUS s1.
-	// Also skip NodePtpDevice status writes until apply finishes.
-	if dn.processManager != nil && dn.processManager.clockMgr != nil {
-		defer dn.processManager.clockMgr.SetApplying(false)
-		dn.syncStatusMu.Lock()
-		dn.processManager.clockMgr.SetApplying(true)
-		dn.syncStatusMu.Unlock()
+// Caller holds applyMu. A timeout never releases the old generation's resources.
+func (dn *Daemon) retireProfile() error {
+	pm := dn.processManager
+	pm.clockMgr.SetApplying(true)
+	if dn.retiring == nil {
+		if dn.cancelApply != nil {
+			dn.cancelApply() // both event loops reject new work from this point
+		}
+		done := make(chan struct{})
+		dn.retiring = done
+		go func() {
+			defer close(done)
+			dn.readyTracker.setConfig(false)
+			pm.installApply(dn.apply) // wait for the admitted process handler
+			if lm := leap.GetManager(); lm != nil {
+				lm.RetireApply()
+			}
+			// Source actions still need the clock generation while draining pending losses.
+			pm.forEachProcess(closeSourceActions)
+			pm.clockMgr.RemoveAllClocks()
+			pm.stopAllProcesses()
+			// Join a sync-status writer admitted before applying was set.
+			dn.syncStatusMu.Lock()
+			pm.process = nil
+			dn.syncStatusMu.Unlock()
+		}()
 	}
+	timer := time.NewTimer(profileShutdownGrace)
+	defer timer.Stop()
+	select {
+	case <-dn.retiring:
+		dn.retiring = nil
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("timed out retiring PTP profile; old work still owns its resources")
+	}
+}
 
-	dn.processManager.stopAllProcesses()
-	// All process should have been stopped,
-	// clear process in process manager.
-	// Assigning processManager.process to nil releases
-	// the underlying slice to the garbage
-	// collector (assuming there are no other
-	// references).
-	dn.processManager.process = nil
-	dn.processManager.clockMgr.RemoveAllClocks()
+func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
+	// Profile updates and HardwareConfig changes share the same retirement.
+	dn.applyMu.Lock()
+	defer dn.applyMu.Unlock()
+	dn.nextApply++
+	if dn.hwUpdateFailed {
+		return fmt.Errorf("PTP apply blocked until HardwareConfig update succeeds")
+	}
+	if err := dn.retireProfile(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(dn.ctx)
+	dn.apply, dn.cancelApply = &event.Apply{Generation: dn.nextApply, Context: ctx}, cancel
+	pm := dn.processManager
+	pm.clockMgr.SetApply(dn.apply)
+	defer func() {
+		if applyErr != nil {
+			if err := dn.retireProfile(); err != nil {
+				applyErr = errors.Join(applyErr, err)
+				return
+			}
+		}
+		pm.clockMgr.SetApplying(false)
+		dn.runSyncStatusUpdate()
+	}()
+
+	profiles := dn.ptpUpdate.profilesSnapshot()
+	glog.Infof("Applying %d node profiles (generation %d)", len(profiles), dn.apply.ID())
 
 	// Purge the alias store so stale interface→PHC mappings from a previous
 	// config application do not persist. All interfaces will be re-registered
@@ -701,7 +786,7 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 	dn.hwconfigsMu.Unlock()
 
 	glog.Infof("updating NodePTPProfiles to:")
-	slices.SortFunc(dn.ptpUpdate.NodeProfiles, func(a, b ptpv1.PtpProfile) int {
+	slices.SortFunc(profiles, func(a, b ptpv1.PtpProfile) int {
 		aHasPhc2sys := processShouldRun(&a, event.Phc2SysProcessName)
 		bHasPhc2sys := processShouldRun(&b, event.Phc2SysProcessName)
 		// sorted in ascending order
@@ -714,27 +799,29 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 		return cmp.Compare(*a.Name, *b.Name)
 	})
 
-	relations := reconcileRelatedProfiles(dn.ptpUpdate.NodeProfiles)
+	relations := reconcileRelatedProfiles(profiles)
 
 	// Update PtpConfig in hardware config manager for clock chain resolution
 	// This is done after sorting and reconciliation to ensure we use the same
 	// processed profiles that will actually be applied. The NodeProfiles are already
 	// filtered to be relevant for this node by calculateNodeProfiles in the controller.
-	if len(dn.ptpUpdate.NodeProfiles) > 0 {
+	if len(profiles) > 0 {
 		ptpConfig := &ptpv1.PtpConfig{
 			Spec: ptpv1.PtpConfigSpec{
-				Profile: dn.ptpUpdate.NodeProfiles,
+				Profile: profiles,
 			},
 		}
 		dn.hardwareConfigManager.SetPtpConfig(ptpConfig)
-		glog.Infof("Updated PtpConfig in hardware config manager with %d profiles (after sorting and reconciliation)", len(dn.ptpUpdate.NodeProfiles))
+		glog.Infof("Updated PtpConfig in hardware config manager with %d profiles (after sorting and reconciliation)", len(profiles))
+	} else {
+		dn.hardwareConfigManager.SetPtpConfig(nil)
 	}
 	// Refresh interface resolver so RHEL 10 npN name mapping uses current system state
 	if err := dn.interfaceResolver.Refresh(); err != nil {
 		glog.Warningf("Failed to refresh interface resolver, name resolution may use stale data: %v", err)
 	}
 
-	topology, err := NewProfileTopology(dn.ptpUpdate.NodeProfiles)
+	topology, err := NewProfileTopology(profiles)
 	if err != nil {
 		return fmt.Errorf("failed to create profile topology: %w", err)
 	}
@@ -743,8 +830,8 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 	// (needed to keep code compatibility elsewhere and allow it to work both with hardware config and plugins)
 
 	// Mutate all profiles with to have a resolved interface
-	for i := range dn.ptpUpdate.NodeProfiles {
-		profile := &dn.ptpUpdate.NodeProfiles[i]
+	for i := range profiles {
+		profile := &profiles[i]
 		glog.Infof("Processing profile: %s", *profile.Name)
 
 		// Log profile details for debugging
@@ -773,8 +860,8 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 	}
 
 	// Apply standalone (non-HA) profiles
-	for i := range dn.ptpUpdate.NodeProfiles {
-		profile := &dn.ptpUpdate.NodeProfiles[i]
+	for i := range profiles {
+		profile := &profiles[i]
 		profileName := getProfileName(profile)
 		if topology.isHAProfile(profileName) || topology.isHAMember(profileName) {
 			continue
@@ -789,21 +876,26 @@ func (dn *Daemon) applyNodePTPProfiles() error {
 
 	// Assemble the HA profile into a composite clock from its member profiles.
 	if topology.haProfile != "" {
-		if err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology); err != nil {
+		if err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology, profiles); err != nil {
 			return fmt.Errorf("failed to assemble HA clock for profile %s: %w", topology.haProfile, err)
 		}
 	}
 	dn.populateHAInterfaces(&topology)
 
 	glog.Infof("All profiles applied, starting %d processes", len(dn.processManager.process))
-	dn.pluginManager.SetEventChannel(dn.processManager.eventsIn)
-	dn.processManager.StartProcesses(dn.ctx)
+	dn.pluginManager.SetEventChannel(pm.eventsIn, dn.apply)
+	if lm := leap.GetManager(); lm != nil {
+		lm.SetApply(dn.apply)
+	}
+	pm.installApply(dn.apply) // the complete graph must precede the first producer
+	if startErr := pm.StartProcesses(dn.ctx); startErr != nil {
+		return startErr
+	}
 	dn.hwconfigsMu.Lock()
 	dn.pluginManager.PopulateHwConfig(dn.hwconfigs)
 	dn.hwconfigsMu.Unlock()
 	*dn.refreshNodePtpDevice = true
 	dn.readyTracker.setConfig(true)
-	dn.doSyncStatusUpdate(true)
 	return nil
 }
 
@@ -976,6 +1068,7 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 			} else {
 				// TODO addScheduling
 				pmcProcess := NewPMCProcess(runID, dn.processManager.eventsIn, clockType, nodeProfile, time.Duration(dn.pmcPollInterval)*time.Second)
+				pmcProcess.apply = dn.apply
 				ptpProc.depProcess = append(ptpProc.depProcess, pmcProcess)
 			}
 			dprocess = ptpProc
@@ -992,6 +1085,9 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 			}
 			var ts2phcProc *ptpProcess
 			ts2phcProc, err = NewTs2phcProcess(env)
+			if err != nil {
+				return err
+			}
 
 			if clockType == event.GM {
 				// If a HardwareConfig defines a GNSS source, locate the serial port and any GNSS initialization commands.
@@ -999,7 +1095,7 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 					return err
 				}
 			}
-			dn.setupDPLL(nodeProfile, clockType, ts2phcProc)
+			err = dn.setupDPLL(nodeProfile, clockType, ts2phcProc)
 			dprocess = ts2phcProc
 		case event.Synce4lProcessName:
 			dprocess, err = NewSyncEProcess(env)
@@ -1026,8 +1122,8 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 // registered with the clock manager (keyed by phc2sys.{runID}.config, which carries
 // the source-selection events); member ptp4l events route to it via its member
 // configs, so members publish no standalone node sync state.
-func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, topology *ProfileTopology) error {
-	haProfile := dn.findProfile(haProfileName)
+func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, topology *ProfileTopology, profiles []ptpv1.PtpProfile) error {
+	haProfile := findProfile(profiles, haProfileName)
 	if haProfile == nil {
 		return fmt.Errorf("HA profile %q not found", haProfileName)
 	}
@@ -1038,7 +1134,7 @@ func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, to
 
 	var members []clock.HAMember
 	for _, memberName := range memberNames {
-		memberProfile := dn.findProfile(memberName)
+		memberProfile := findProfile(profiles, memberName)
 		memberRunID, hasRunID := topology.profileRunID[memberName]
 		if memberProfile == nil || !hasRunID {
 			glog.Warningf("HA profile %q references member profile %q which is not applied; skipping it", haProfileName, memberName)
@@ -1080,10 +1176,10 @@ func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, to
 }
 
 // findProfile returns the applied node profile with the given name, or nil.
-func (dn *Daemon) findProfile(name string) *ptpv1.PtpProfile {
-	for i := range dn.ptpUpdate.NodeProfiles {
-		if getProfileName(&dn.ptpUpdate.NodeProfiles[i]) == name {
-			return &dn.ptpUpdate.NodeProfiles[i]
+func findProfile(profiles []ptpv1.PtpProfile, name string) *ptpv1.PtpProfile {
+	for i := range profiles {
+		if getProfileName(&profiles[i]) == name {
+			return &profiles[i]
 		}
 	}
 	return nil
@@ -1171,6 +1267,7 @@ func processConfigFor(dprocess *ptpProcess, clockType event.ClockType, eventCh c
 		ConfigName:      dprocess.configName,
 		EventChannel:    eventCh,
 		InitialPTPState: event.PTP_FREERUN,
+		Apply:           dprocess.apply,
 	}
 	if dprocess.ptpClockThreshold != nil {
 		cfg.GMThreshold = config.Threshold{
@@ -1235,6 +1332,7 @@ func (dn *Daemon) setupGPSDAndGPSPipe(nodeProfile *ptpv1.PtpProfile, dprocess *p
 
 	// init gpspipe
 	gpsPipeProcess := NewGpsPipeProcess(dprocess.messageTag, nodeProfile, dn.processManager.eventsIn, dprocess.configName)
+	gpsPipeProcess.(*GpsPipe).apply = dn.apply
 	dprocess.depProcess = append(dprocess.depProcess, gpsPipeProcess)
 
 	// Ts2phc startup condition

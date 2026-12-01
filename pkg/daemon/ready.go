@@ -22,6 +22,9 @@ type ReadyTracker struct {
 }
 
 func (rt *ReadyTracker) Ready() (bool, string) {
+	if pm := rt.processManager; pm != nil && pm.clockMgr != nil && pm.clockMgr.IsApplying() {
+		return false, "Config not applied"
+	}
 	rt.mutex.Lock()
 	defer rt.mutex.Unlock()
 

@@ -34,7 +34,6 @@ func NewPMCProcess(runID int, eventCh chan<- event.Event, clockType event.ClockT
 		clockType:         clockType,
 		waitInterval:      waitInterval,
 		profile:           nodeProfile,
-		getMonitorFn:      pmcPkg.GetPMCMontior,
 		conditions: map[process.Action]process.Condition{
 			process.ActionStart: process.OnProcessUp{
 				Source:     event.PTP4l,
@@ -62,6 +61,7 @@ type PMCProcess struct {
 	clockType    event.ClockType
 	messageTag   string
 	eventCh      chan<- event.Event
+	apply        *event.Apply
 	profile      *ptpv1.PtpProfile
 
 	getMonitorFn func(string) (*expect.GExpect, <-chan error, error)
@@ -180,6 +180,7 @@ func (pmc *PMCProcess) Start(_ context.Context) error {
 	}
 	pmc.stopCh = make(chan struct{})
 	pmc.processState = process.Starting
+	pmc.wg.Add(1)
 	pmc.lock.Unlock()
 
 	pmc.run()
@@ -187,7 +188,6 @@ func (pmc *PMCProcess) Start(_ context.Context) error {
 }
 
 func (pmc *PMCProcess) run() {
-	pmc.wg.Add(1)
 	go func() {
 		defer pmc.wg.Done()
 		defer func() {
@@ -197,11 +197,18 @@ func (pmc *PMCProcess) run() {
 				pmc.setProcessState(process.Dead)
 			}
 			pmc.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown)
+			sendProcessStatusEvent(pmc.apply, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown)
 		}()
-		pmc.setProcessState(process.Running)
+		// Startup and Stop share the monitor state.
+		pmc.lock.Lock()
+		if pmc.processState == process.Stopping || !pmc.apply.Active() {
+			pmc.lock.Unlock()
+			return
+		}
+		pmc.processState = process.Running
+		pmc.lock.Unlock()
 		pmc.ProcessStatus(PtpProcessUp)
-		sendProcessStatusEvent(pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
+		sendProcessStatusEvent(pmc.apply, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
 		_ = pmc.Monitor()
 	}()
 }
@@ -212,10 +219,11 @@ type workerSignal struct {
 	restartProcess bool
 }
 
-// Poll runs a Poll operation in a goroutine and sends the result to the struct's ParentDataSet channel
-func (pmc *PMCProcess) Poll() {
+func (pmc *PMCProcess) poll(doneCh <-chan struct{}) {
 	select {
 	case <-pmc.stopCh:
+		return
+	case <-doneCh:
 		return
 	default:
 	}
@@ -226,11 +234,22 @@ func (pmc *PMCProcess) Poll() {
 		return
 	}
 
-	pmc.parentDSCh <- parentDS
+	select {
+	case pmc.parentDSCh <- parentDS:
+	case <-doneCh:
+	}
 }
 
 func (pmc *PMCProcess) monitor() error {
-	exp, r, err := pmc.getMonitorFn(pmc.configFileName)
+	var exp *expect.GExpect
+	var r <-chan error
+	var err error
+	if pmc.getMonitorFn != nil {
+		exp, r, err = pmc.getMonitorFn(pmc.configFileName)
+		r = utils.ExpectCompletion(r)
+	} else {
+		exp, r, err = pmcPkg.GetPMCMontior(pmc.configFileName, pmc.stopCh)
+	}
 	if err != nil {
 		if exp != nil {
 			utils.CloseExpect(exp, r)
@@ -241,11 +260,7 @@ func (pmc *PMCProcess) monitor() error {
 	doneCh := make(chan struct{})
 	workerCh := make(chan workerSignal, 5)
 	var workers sync.WaitGroup
-	workers.Add(1)
-	go func() {
-		defer workers.Done()
-		pmc.expectWorker(exp, pmc.parentDSCh, workerCh, doneCh)
-	}()
+	workers.Go(func() { pmc.expectWorker(exp, pmc.parentDSCh, workerCh, doneCh, &workers) })
 	defer func() {
 		close(doneCh)
 		utils.CloseExpect(exp, r)
@@ -264,7 +279,7 @@ func (pmc *PMCProcess) monitor() error {
 		case <-pmc.stopCh:
 			return nil
 		case parentDS := <-pmc.parentDSCh:
-			go pmc.handleParentDS(parentDS)
+			pmc.handleParentDS(parentDS)
 		case signal := <-workerCh:
 			if signal.restartProcess {
 				glog.Warningf("PMC process exited (%v)", signal.err)
@@ -274,7 +289,7 @@ func (pmc *PMCProcess) monitor() error {
 	}
 }
 
-func (pmc *PMCProcess) expectWorker(exp *expect.GExpect, parentDSCh chan<- protocol.ParentDataSet, signalCh chan<- workerSignal, doneCh <-chan struct{}) {
+func (pmc *PMCProcess) expectWorker(exp *expect.GExpect, parentDSCh chan<- protocol.ParentDataSet, signalCh chan<- workerSignal, doneCh <-chan struct{}, workers *sync.WaitGroup) {
 	expectTimeout := pmc.waitInterval
 	if expectTimeout <= 0 {
 		expectTimeout = defaultMonitorWaitInterval
@@ -289,7 +304,7 @@ func (pmc *PMCProcess) expectWorker(exp *expect.GExpect, parentDSCh chan<- proto
 		default:
 		}
 
-		go pmc.Poll() // Check if anything changed while handling the last message
+		workers.Go(func() { pmc.poll(doneCh) }) // Check if anything changed while handling the last message
 		_, matches, expectErr := exp.Expect(pmcPkg.GetMonitorRegex(pmc.monitorParentData), expectTimeout)
 
 		if expectErr != nil {
@@ -308,7 +323,11 @@ func (pmc *PMCProcess) expectWorker(exp *expect.GExpect, parentDSCh chan<- proto
 			if procErr != nil {
 				glog.Warningf("failed to process message for PARENT_DATA_SET: %s", procErr)
 			} else {
-				parentDSCh <- *processedMessage
+				select {
+				case parentDSCh <- *processedMessage:
+				case <-doneCh:
+					return
+				}
 			}
 		}
 
@@ -324,13 +343,13 @@ func (pmc *PMCProcess) handleParentDS(parentDS protocol.ParentDataSet) {
 	pmc.parentDS = &parentDS
 
 	select {
-	case pmc.eventCh <- event.Event{
+	case pmc.eventCh <- pmc.apply.Stamp(event.Event{
 		Source:    event.PMC,
 		CfgName:   pmc.configFileName,
 		ClockType: pmc.clockType,
 		Time:      time.Now().UnixMilli(),
 		Data:      &event.ParentDSData{ParentDataSet: parentDS},
-	}:
+	}):
 	default:
 		glog.Warning("event channel full, dropping ParentDS update")
 	}

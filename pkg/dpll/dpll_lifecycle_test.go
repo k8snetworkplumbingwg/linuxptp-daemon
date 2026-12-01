@@ -2,16 +2,82 @@ package dpll
 
 import (
 	"context"
+	"io"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/config"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
+	"github.com/mdlayher/genetlink"
+	"github.com/mdlayher/netlink"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type notificationSocket struct {
+	closed, failed, release chan struct{}
+}
+
+func (s *notificationSocket) Close() error {
+	close(s.closed)
+	return nil
+}
+
+func (*notificationSocket) Send(netlink.Message) error           { return io.ErrUnexpectedEOF }
+func (*notificationSocket) SendMessages([]netlink.Message) error { return io.ErrUnexpectedEOF }
+
+func (s *notificationSocket) Receive() ([]netlink.Message, error) {
+	select {
+	case <-s.failed:
+		return nil, io.ErrUnexpectedEOF
+	case <-s.closed:
+		<-s.release
+		return nil, syscall.EBADF
+	}
+}
+
+func TestDpllNetlinkRedialsOnlyWhileActive(t *testing.T) {
+	for _, reason := range []string{"stop", "apply canceled", "receive failure"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				d := &DpllConfig{stopCh: make(chan struct{}), processConfig: config.ProcessConfig{
+					Apply: &event.Apply{Generation: 1, Context: ctx},
+				}}
+				socket := &notificationSocket{closed: make(chan struct{}), failed: make(chan struct{}), release: make(chan struct{})}
+				c := genetlink.NewConn(netlink.NewConn(socket, 0))
+				redial := make(chan bool, 1)
+				go func() { redial <- d.monitorNetlinkConn(ctx, c) }()
+				synctest.Wait()
+				switch reason {
+				case "stop":
+					close(d.stopCh)
+				case "apply canceled":
+					cancel()
+				case "receive failure":
+					close(socket.failed)
+				}
+				synctest.Wait()
+				if reason != "receive failure" {
+					// Even a quiet socket is closed, but do not return before the listener exits.
+					require.Empty(t, redial)
+				}
+				close(socket.release)
+				require.Equal(t, reason == "receive failure", <-redial)
+				select {
+				case <-socket.closed:
+				default:
+					t.Fatal("monitor did not close the socket")
+				}
+			})
+		})
+	}
+}
 
 func waitDpllState(t *testing.T, d *DpllConfig, want process.State) {
 	t.Helper()
@@ -94,4 +160,31 @@ func TestDpllStopCreatedNoop(t *testing.T) {
 	d := NewDpll(1, 10, 2, 5, "ens01", []event.EventSource{event.GNSS}, MOCK, map[string]map[string]string{}, 0, 0, 0, config.ProcessConfig{}, &ptpv1.PtpProfile{})
 	require.NoError(t, d.Stop())
 	assert.Equal(t, process.Created, d.State())
+}
+
+func TestDpllRetirementWaitsForNotificationWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		events := make(chan event.Event, 2)
+		apply := &event.Apply{Generation: 5, Context: ctx}
+		d := NewDpll(1, 10, 2, 5, "ens01", []event.EventSource{event.GNSS}, MOCK, nil, 0, 0, 0,
+			config.ProcessConfig{Apply: apply, EventChannel: events}, &ptpv1.PtpProfile{})
+		require.NoError(t, d.Start(ctx))
+		require.Equal(t, apply.ID(), (<-events).ApplyGeneration)
+		release := make(chan struct{})
+		d.workers.Go(func() { <-release })
+		cancel()
+		stopped := make(chan error, 1)
+		go func() { stopped <- d.Stop() }()
+		<-d.stopCh
+		synctest.Wait()
+		select {
+		case err := <-stopped:
+			t.Fatalf("Stop returned before notification work: %v", err)
+		default:
+		}
+		close(release)
+		require.NoError(t, <-stopped)
+	})
 }

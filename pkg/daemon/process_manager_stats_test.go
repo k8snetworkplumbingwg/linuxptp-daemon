@@ -2,17 +2,207 @@ package daemon
 
 import (
 	"context"
+	"os"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clock"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clockmgr"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/hardwareconfig"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/network"
 	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
+	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
+	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestApplyGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		oldCtx, retire := context.WithCancel(ctx)
+		defer retire()
+		old := &event.Apply{Generation: 1, Context: oldCtx}
+		current := &event.Apply{Generation: 2, Context: ctx}
+		queue := make(chan event.Event, 4)
+		cm := clockmgr.Init("test", queue, nil, nil, nil, nil)
+		stats := make(chan process.EventStats, 1)
+		pm := &ProcessManager{eventsIn: make(chan event.Event, 4), eventsOut: queue, statsIn: stats}
+		pm.installApply(old)
+		go pm.processEvents(ctx)
+		pm.eventsIn <- old.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, Reset: true})
+		delayedReset := <-queue // was admitted by ProcessManager before retirement
+		retire()
+		pm.installApply(old) // join the admitted handler before rebuilding the graph
+
+		waiter := &stubProcess{name: "waiter", conds: map[process.Action]process.Condition{
+			process.ActionStart: process.OnSourceQualified{ConfigName: ptp4lConfig},
+		}}
+		dead := &stubProcess{name: event.Ts2PhcProcessName, state: process.Dead, cfgName: "ts2phc.0.config"}
+		pm.process = []process.Process{waiter, dead}
+		cm.SetApply(current)
+		cm.SetApplying(true)
+		clk, err := clock.NewTBC(ptp4lConfig, func() int { return 37 }, &pmc.MockClient{}, "")
+		require.NoError(t, err)
+		require.NoError(t, cm.AddClock(clk))
+		qlf, err := cm.ConfigureSourceQualification(ptp4lConfig, []string{"tr0"}, utils.QualificationConfig{
+			QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1})
+		require.NoError(t, err)
+		pm.installApply(current)
+		stats <- process.EventStats{ApplyGeneration: old.ID(), SourceQualified: map[string]bool{ptp4lConfig: true}}
+		pm.eventsIn <- old.Stamp(event.ProcessStatusEvent(event.TS2PHC, dead.ConfigName(), event.TBC, "", PtpProcessDown))
+		synctest.Wait()
+		require.Zero(t, waiter.Starts())
+		require.Zero(t, dead.Starts())
+		require.Empty(t, queue)
+
+		for _, observation := range []*event.PTPSourceObservation{
+			{Generation: qlf, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)},
+			{Generation: qlf, ServoState: "s2", Offset: 5},
+		} {
+			pm.eventsIn <- current.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, IFace: "tr0", Data: observation})
+			cm.ProcessEvent(<-queue)
+		}
+		cm.ProcessEvent(delayedReset)
+		cm.ProcessEvent(old.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig,
+			Data: &event.PTPSourceObservation{Generation: qlf, SourceLost: true}}))
+		stats <- <-cm.StatsUpdatesCh()
+		synctest.Wait()
+		require.Equal(t, 1, waiter.Starts(), "startup evidence must be accepted without replay")
+	})
+}
+
+func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		apply := &event.Apply{Generation: 1, Context: ctx}
+		cm := clockmgr.Init("test", make(chan event.Event, 4), nil, nil, nil, nil)
+		pm := &ProcessManager{clockMgr: cm}
+		dn := &Daemon{apply: apply, cancelApply: cancel, ctx: context.Background(), nextApply: 1, processManager: pm,
+			readyTracker: &ReadyTracker{}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+		cm.SetApply(apply)
+		pm.installApply(apply)
+		clk, err := clock.NewTBC(ptp4lConfig, func() int { return 37 }, &pmc.MockClient{}, "")
+		require.NoError(t, err)
+		require.NoError(t, cm.AddClock(clk))
+		qlf, err := cm.ConfigureSourceQualification(ptp4lConfig, []string{"tr0"}, utils.QualificationConfig{
+			QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1})
+		require.NoError(t, err)
+		started, release := make(chan struct{}), make(chan struct{})
+		releaseAction := sync.OnceFunc(func() { close(release) })
+		defer releaseAction()
+		calls := make(chan bool, 3)
+		p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: ptp4lConfig, apply: apply},
+			dn: dn, sourceQualification: &sourceQualificationRuntime{generation: qlf, ctx: ctx},
+			pm: sourceInputPlugin(func(qualified bool) error {
+				calls <- qualified
+				select {
+				case <-started:
+				default:
+					close(started)
+					<-release
+				}
+				return nil
+			}),
+		}
+		pm.process = []process.Process{p}
+		updates := make(chan event.Event, 1)
+		cm.SetProcessUpdateChannel(updates)
+		send := func(observation *event.PTPSourceObservation) {
+			observation.Generation = qlf
+			cm.ProcessEvent(apply.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, IFace: "tr0", Data: observation}))
+			select {
+			case update := <-updates:
+				pm.dispatchEvent(ctx, update)
+			default:
+				t.Fatal("missing process update")
+			}
+		}
+		send(&event.PTPSourceObservation{PortRole: utils.ToPtr(parserconstants.PortRoleSlave)})
+		<-started
+		send(&event.PTPSourceObservation{ServoState: "s2", Offset: 5})
+		send(&event.PTPSourceObservation{SourceLost: true})
+		require.ErrorContains(t, dn.UpdateHardwareConfig(nil), "timed out retiring")
+		require.False(t, dn.hardwareConfigManager.HasReadyHardwareConfigs())
+		require.ErrorContains(t, dn.applyNodePTPProfiles(), "HardwareConfig update")
+		releaseAction()
+		require.NoError(t, dn.UpdateHardwareConfig(nil))
+		require.Len(t, calls, 2)
+		require.False(t, <-calls)
+		require.False(t, <-calls, "pending source loss must finish, but the queued enable must not run")
+		require.True(t, dn.hardwareConfigManager.HasReadyHardwareConfigs())
+	})
+}
+
+func TestDaemonShutdownWaitsForRetirement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stop, retiring, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		finish := sync.OnceFunc(func() { close(retiring) })
+		defer finish()
+		dn := &Daemon{ptpUpdate: &LinuxPTPConfUpdate{}, stopCh: stop, cancel: cancel, retiring: retiring,
+			processManager: &ProcessManager{clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil)}}
+		go func() { defer close(done); dn.Run(ctx) }()
+		close(stop)
+		synctest.Wait()
+		time.Sleep(profileShutdownGrace)
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("final shutdown must outlast the reload timeout")
+		default:
+		}
+		finish()
+		<-done
+		require.Nil(t, dn.retiring)
+	})
+}
+
+func TestFailedHardwareUpdateBlocksPTPApply(t *testing.T) {
+	hardwareconfig.SetupMockDpllPinsForTestsWithError(assert.AnError)
+	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+		ptpUpdate: &LinuxPTPConfUpdate{}, interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
+		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+	require.ErrorContains(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{{}}), "failed to get DPLL pins")
+	require.ErrorContains(t, dn.applyNodePTPProfiles(), "HardwareConfig update")
+	require.Equal(t, uint64(1), dn.nextApply)
+	require.NoError(t, dn.UpdateHardwareConfig(nil))
+	require.False(t, dn.hwUpdateFailed)
+}
+
+func TestHardwareConfigResolvesDesiredProfileBeforeFirstApply(t *testing.T) {
+	hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
+	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	resolver := network.NewInterfaceResolverWithInterfaces([]string{"lonp0"})
+	stale, _ := resolver.Resolve("lo")
+	require.Equal(t, "lonp0", stale)
+	dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+		ptpUpdate:         &LinuxPTPConfUpdate{NodeProfiles: []ptpv1.PtpProfile{{Name: utils.ToPtr("ptpconfig_test"), Interface: utils.ToPtr("lo")}}},
+		interfaceResolver: resolver, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+	hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{RelatedPtpProfileName: "test", Profile: ptpv2alpha1.HardwareProfile{
+		ClockType: utils.ToPtr(hardwareconfig.ClockTypeTGM), ClockChain: &ptpv2alpha1.ClockChain{},
+	}}}
+	require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+	t.Run("refreshes stale interface cache", func(t *testing.T) {
+		if _, err := os.Stat("/sys/class/net/lo"); err != nil {
+			t.Skipf("requires Linux sysfs with a loopback interface: %v", err)
+		}
+		iface, _ := resolver.Resolve("lo")
+		require.Equal(t, "lo", iface, "the manager's resolver is unset, so only the daemon can refresh this cache")
+	})
+}
 
 type observedProcessStateCondition struct {
 	process.OnProcessState

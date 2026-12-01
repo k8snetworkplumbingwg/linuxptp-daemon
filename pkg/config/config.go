@@ -112,6 +112,7 @@ func GetKubeConfig() (*rest.Config, error) {
 }
 
 type ProcessConfig struct {
+	Apply           *event.Apply
 	ClockType       event.ClockType
 	ConfigName      string
 	EventChannel    chan<- event.Event
