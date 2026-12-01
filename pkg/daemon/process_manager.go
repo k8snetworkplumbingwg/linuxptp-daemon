@@ -13,8 +13,6 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 )
 
-const processStartTimeout = 10 * time.Second
-const processRestartTimeout = processStartTimeout
 const waitingProcessReconcileInterval = 10 * time.Second
 
 // ProcessManager manages a set of ptpProcess
@@ -22,19 +20,48 @@ const waitingProcessReconcileInterval = 10 * time.Second
 // Processes in ProcessManager will be started
 // or stopped simultaneously.
 type ProcessManager struct {
-	eventMu  sync.Mutex // event handling and retirement share the installed graph
-	apply    *event.Apply
-	starting sync.Map // initial startup and the event loop may start the same process
+	eventMu      sync.Mutex // event loop and retirement share the installed graph and starts
+	apply        *event.Apply
+	startTick    uint64
+	lastStart    map[process.Process]uint64
+	starts       map[process.Process]*processStart
+	starting     *processStart
+	initialStart *initialStart
 
-	process        []process.Process
-	waitingProcess []process.Process
-	eventsIn       chan event.Event
-	eventsOut      chan event.Event
-	statsIn        <-chan process.EventStats
-	latestStats    process.EventStats // updated only from the processed-snapshot channel
-	processOnce    sync.Once
-	clockMgr       *clockmgr.ClockManager
-	daemon         *Daemon
+	process       []process.Process
+	eventsIn      chan event.Event
+	eventsOut     chan event.Event
+	statsIn       <-chan process.EventStats
+	latestStats   process.EventStats // updated only from the processed-snapshot channel
+	processOnce   sync.Once
+	eventsDone    chan struct{}
+	startRequests chan *initialStart
+	clockMgr      *clockmgr.ClockManager
+	daemon        *Daemon
+}
+
+type initialStart struct {
+	apply             *event.Apply
+	result            chan error
+	firstAttemptsLeft int
+	errs              []error
+}
+
+// initialStartFailures means the graph was installed and only process starts failed.
+type initialStartFailures struct{ error }
+
+// Unwrap exposes the individual startup failures to errors.Is and errors.As.
+func (e initialStartFailures) Unwrap() error { return e.error }
+
+type processStart struct {
+	proc      process.Process
+	condition process.StateAwareCondition
+	retryAt   uint64 // zero for first attempts; failures wait for the next tick
+	initial   bool
+	restart   bool // crash recovery does not repeat the startup hooks
+	stop      bool
+	done      chan struct{}
+	err       error // read only after done closes
 }
 
 // findProcessesByName returns a list of processes with the given name
@@ -48,29 +75,6 @@ func (pm *ProcessManager) findProcessesByName(name string) []process.Process {
 	return procs
 }
 
-func startProcessWithRetry(ctx context.Context, p process.Process, timeout time.Duration) error {
-	timeoutCh := time.After(timeout)
-	var lastErr error
-	for retryCount := 0; ; retryCount++ {
-		select {
-		case <-ctx.Done():
-			glog.Infof("exiting start for %s in profile %s, context cancelled", p.Name(), getProfileName(p.Profile()))
-			return nil
-		case <-timeoutCh:
-			return fmt.Errorf("failed to start %s after %d attempts: %s", p.Name(), retryCount, lastErr)
-		default:
-			err := p.Start(ctx)
-			if err != nil {
-				lastErr = err
-				glog.Errorf("failed to start process %s: %s, retrying...", p.Name(), err)
-				time.Sleep(500 * time.Millisecond)
-				continue
-			}
-			return nil
-		}
-	}
-}
-
 func (pm *ProcessManager) forEachProcess(fn func(process.Process)) {
 	for _, p := range pm.process {
 		for _, d := range p.DependentProcesses() {
@@ -80,19 +84,16 @@ func (pm *ProcessManager) forEachProcess(fn func(process.Process)) {
 	}
 }
 
-func (pm *ProcessManager) startProcess(ctx context.Context, p process.Process) error {
-	done := make(chan struct{})
-	if _, starting := pm.starting.LoadOrStore(p, done); starting {
-		return nil
-	}
-	defer pm.starting.Delete(p)
-	defer close(done)
-	if err := startProcessWithRetry(ctx, p, processStartTimeout); err != nil {
-		glog.Errorf("Failed to start process: %s", err)
-		return err
-	}
+// startProcess runs off the event loop so startup hooks and hardware reads don't stall forwarding.
+func (pm *ProcessManager) startProcess(ctx context.Context, p process.Process, restart bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := p.Start(ctx); err != nil {
+		return err
+	}
+	if restart || ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if pm.daemon != nil {
 		if profile := p.Profile(); profile != nil {
@@ -103,38 +104,214 @@ func (pm *ProcessManager) startProcess(ctx context.Context, p process.Process) e
 	return nil
 }
 
-// StartProcesses initiates the event forwarding and starts processes with Immediate conditions.
+// StartProcesses waits for one attempt per eligible Immediate process, not for retries.
 func (pm *ProcessManager) StartProcesses(ctx context.Context) error {
-	pm.processOnce.Do(func() { go pm.processEvents(ctx) }) // the loop outlives each apply
-	if pm.apply != nil {
-		ctx = pm.apply.Context
+	pm.startEvents(ctx)
+	pm.eventMu.Lock()
+	apply := pm.apply
+	pm.eventMu.Unlock()
+	if apply != nil {
+		ctx = apply.Context
 	}
+	var stop <-chan struct{}
+	if pm.daemon != nil {
+		stop = pm.daemon.stopCh // Run may still be waiting for startup when main signals shutdown.
+	}
+	req := &initialStart{apply: apply, result: make(chan error, 1)}
+	for requests := pm.startRequests; ; {
+		select {
+		case requests <- req:
+			requests = nil
+		case err := <-req.result:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stop:
+			return context.Canceled
+		case <-pm.eventsDone:
+			return errors.New("process event loop exited during startup")
+		}
+	}
+}
+
+// startEvents starts one event loop shared by successive profile applies.
+func (pm *ProcessManager) startEvents(ctx context.Context) {
+	pm.processOnce.Do(func() {
+		pm.startRequests = make(chan *initialStart)
+		pm.eventsDone = make(chan struct{})
+		go func() {
+			defer close(pm.eventsDone)
+			pm.processEvents(ctx)
+		}()
+	})
+}
+
+// queueInitialStarts admits the first-attempt batch only if its apply is still current and active.
+func (pm *ProcessManager) queueInitialStarts(req *initialStart) {
+	pm.eventMu.Lock()
+	defer pm.eventMu.Unlock()
+	if pm.apply != req.apply || !req.apply.Active() {
+		req.result <- context.Canceled
+		return
+	}
+	if pm.initialStart != nil {
+		req.result <- errors.New("initial startup is already in progress")
+		return
+	}
+	pm.initialStart = req
 	immediate := process.Immediate{}
-	var startErrors []error
 	pm.forEachProcess(func(p process.Process) {
 		if st := p.State(); st != process.Created && st != process.Stopped {
 			return
 		}
 		cond := process.GetCondition(p, process.ActionStart, immediate)
 		if _, imm := cond.(process.Immediate); imm {
-			if err := pm.startProcess(ctx, p); err != nil {
-				startErrors = append(startErrors, fmt.Errorf("start %s[%s]: %w", p.Name(), p.ConfigName(), err))
+			start := pm.queueStart(processStart{proc: p})
+			if !start.initial {
+				start.initial = true
+				req.firstAttemptsLeft++
 			}
 			return
 		}
 		glog.Infof("ProcessManager: waiting to start %s until %s", p.Name(), cond)
 	})
-	return errors.Join(startErrors...)
+	pm.finishInitialStart()
+}
+
+// queueStart coalesces requests for the same process without making a retry eligible early.
+func (pm *ProcessManager) queueStart(start processStart) *processStart {
+	if s := pm.starts[start.proc]; s != nil {
+		if start.condition == nil {
+			s.stop = false
+			if s.done == nil {
+				s.condition = nil // An event can satisfy the gate, but cannot advance retryAt.
+			}
+		}
+		return s
+	}
+	if pm.starts == nil {
+		pm.starts = make(map[process.Process]*processStart)
+	}
+	pm.starts[start.proc] = &start
+	return &start
+}
+
+// nextStart returns the in-flight attempt or launches the next eligible one in graph order.
+func (pm *ProcessManager) nextStart(ctx context.Context) *processStart {
+	pm.eventMu.Lock()
+	defer pm.eventMu.Unlock()
+	if pm.apply != nil {
+		ctx = pm.apply.Context
+	}
+	if pm.starting != nil || ctx.Err() != nil || len(pm.starts) == 0 {
+		return pm.starting
+	}
+	if pm.readLatestStats() {
+		pm.reconcileWaiting(ctx)
+	}
+	// Use the existing graph order, not a second queue of process identities.
+	pm.forEachProcess(func(p process.Process) {
+		s := pm.starts[p]
+		if pm.starting != nil || s == nil || s.retryAt > pm.startTick || ctx.Err() != nil {
+			return
+		}
+		if s.retryAt != 0 && pm.initialStart != nil && !s.initial {
+			return // Finish the initial pass before admitting retries.
+		}
+		if s.stop {
+			delete(pm.starts, p)
+			pm.reportStart(s)
+			return
+		}
+		if s.condition != nil && !s.condition.MetByCurrentState(s.proc, pm.sourceProcessUp, pm.latestStats) {
+			if s.retryAt == 0 {
+				delete(pm.starts, p)
+				pm.reportStart(s)
+			} else {
+				s.retryAt = pm.startTick + 1
+			}
+			return
+		}
+		pm.starting = s
+		s.done = make(chan struct{})
+		go func() {
+			defer close(s.done)
+			s.err = pm.startProcess(ctx, s.proc, s.restart)
+		}()
+	})
+	return pm.starting
+}
+
+// finishStart handles the worker result, giving a pending stop priority over a retry.
+func (pm *ProcessManager) finishStart(s *processStart) {
+	pm.eventMu.Lock()
+	defer pm.eventMu.Unlock()
+	if pm.starting != s {
+		return // Retirement already owns the completion.
+	}
+	pm.starting = nil
+	delete(pm.starts, s.proc)
+	if !pm.apply.Active() {
+		return
+	}
+	if pm.lastStart == nil {
+		pm.lastStart = make(map[process.Process]uint64)
+	}
+	pm.lastStart[s.proc] = pm.startTick
+	switch {
+	case s.stop:
+		s.proc.Stop()
+	case s.err != nil:
+		pm.queueStart(processStart{proc: s.proc, condition: s.condition, restart: s.restart, retryAt: pm.startTick + 1})
+	case s.proc.State() == process.Dead:
+		// The child exited before its startup hook finished.
+		pm.queueRestart(s.proc)
+	}
+	pm.reportStart(s)
+}
+
+// reportStart groups initial failures for the caller and logs failures outside that batch.
+func (pm *ProcessManager) reportStart(s *processStart) {
+	if s.initial {
+		if s.err != nil {
+			pm.initialStart.errs = append(pm.initialStart.errs, fmt.Errorf("start %s[%s]: %w", s.proc.Name(), s.proc.ConfigName(), s.err))
+		}
+		pm.initialStart.firstAttemptsLeft--
+		pm.finishInitialStart()
+	} else if s.err != nil {
+		glog.Errorf("start %s[%s]: %v", s.proc.Name(), s.proc.ConfigName(), s.err)
+	}
+}
+
+// finishInitialStart releases the caller once all first attempts are accounted for, even with retries queued.
+func (pm *ProcessManager) finishInitialStart() {
+	if b := pm.initialStart; b != nil && b.firstAttemptsLeft == 0 {
+		var err error
+		if joined := errors.Join(b.errs...); joined != nil {
+			err = initialStartFailures{joined}
+		}
+		b.result <- err
+		pm.initialStart = nil
+	}
 }
 
 func (pm *ProcessManager) processEvents(ctx context.Context) {
 	reconcileTicker := time.NewTicker(waitingProcessReconcileInterval)
 	defer reconcileTicker.Stop()
 	for {
+		start := pm.nextStart(ctx)
+		var startDone <-chan struct{}
+		if start != nil {
+			startDone = start.done
+		}
 		select {
 		case <-ctx.Done():
 			glog.V(20).Info("ProcessManager: event forwarder stopped (context cancelled)")
 			return
+		case req := <-pm.startRequests:
+			pm.queueInitialStarts(req)
+		case <-startDone:
+			pm.finishStart(start)
 		case ev, ok := <-pm.eventsIn:
 			if !ok {
 				glog.V(20).Info("ProcessManager: event forwarder stopped (inbound closed)")
@@ -154,7 +331,10 @@ func (pm *ProcessManager) processEvents(ctx context.Context) {
 				}
 			})
 		case <-reconcileTicker.C:
-			pm.withApply(ctx, pm.reconcileWaiting)
+			pm.withApply(ctx, func(ctx context.Context) {
+				pm.startTick++
+				pm.reconcileWaiting(ctx)
+			})
 		}
 	}
 }
@@ -201,34 +381,55 @@ func (pm *ProcessManager) dispatchEvent(ctx context.Context, ev event.Event) {
 }
 
 func (pm *ProcessManager) installApply(apply *event.Apply) {
-	// Join the last admitted handler, or publish the complete replacement graph.
 	pm.eventMu.Lock()
 	defer pm.eventMu.Unlock()
 	pm.apply = apply
 	pm.latestStats = process.EventStats{}
-	pm.waitingProcess = nil
 }
 
-func waitingOnCondition(p process.Process) bool {
-	switch p.State() {
-	case process.Created:
-		return nil != process.GetCondition(p, process.ActionStart, nil)
-	case process.Stopping, process.Stopped, process.Dead:
-		return nil != process.GetCondition(p, process.ActionRestart, nil)
-	case process.Starting, process.Running:
-		return nil != process.GetCondition(p, process.ActionStop, nil)
+// retireApply drops queued starts and joins the worker after cancellation closes admission.
+func (pm *ProcessManager) retireApply() {
+	pm.eventMu.Lock()
+	s := pm.starting
+	pm.starting, pm.starts, pm.initialStart = nil, nil, nil
+	pm.lastStart = nil
+	pm.latestStats = process.EventStats{}
+	pm.eventMu.Unlock()
+	if s != nil {
+		<-s.done
 	}
-	return false
 }
 
-func (pm *ProcessManager) getWaitingProcesses() []process.Process {
-	var waiting []process.Process
-	pm.forEachProcess(func(p process.Process) {
-		if waitingOnCondition(p) {
-			waiting = append(waiting, p)
+// nextCondition accounts for pending transitions before the process state changes.
+func (pm *ProcessManager) nextCondition(p process.Process) (process.Action, process.Condition) {
+	var st process.State
+	if s := pm.starts[p]; s != nil && (s.condition == nil || s == pm.starting || s.retryAt != 0) {
+		if s.stop {
+			st = process.Stopped
+		} else {
+			st = process.Running // Stop conditions can revoke a start before it completes.
 		}
-	})
-	return waiting
+	} else {
+		st = p.State()
+	}
+	switch st {
+	case process.Created:
+		return process.ActionStart, process.GetCondition(p, process.ActionStart, nil)
+	case process.Stopped, process.Dead:
+		return process.ActionRestart, process.GetCondition(p, process.ActionRestart, nil)
+	case process.Running:
+		return process.ActionStop, process.GetCondition(p, process.ActionStop, nil)
+	}
+	return 0, nil
+}
+
+// stopForCondition marks queued starts to skip and lets in-flight starts finish before Stop.
+func (pm *ProcessManager) stopForCondition(p process.Process) {
+	if s := pm.starts[p]; s != nil {
+		s.stop = true
+		return
+	}
+	p.Stop()
 }
 
 // sourceProcessUp reports whether the process with the given name and config
@@ -250,114 +451,77 @@ func (pm *ProcessManager) sourceProcessUp(name, cfg string) bool {
 	return found
 }
 
-// reconcileWaiting evaluates persistent conditions against current process
-// state and the latest received clock snapshot. It never queries ClockManager.
-// Periodic reconciliation also recovers late or missed process prerequisites.
-func (pm *ProcessManager) reconcileWaiting(ctx context.Context) {
-	if ctx.Err() != nil {
-		return
-	}
-	pm.waitingProcess = pm.getWaitingProcesses()
+// readLatestStats reports whether it accepted a queued snapshot for the current apply.
+func (pm *ProcessManager) readLatestStats() bool {
 	// A plugin/process event may be selected while a newer snapshot is already
 	// queued. Use that pushed value rather than evaluating an older cached state.
 	select {
 	case stats, ok := <-pm.statsIn:
 		if ok && pm.apply.Accepts(stats.ApplyGeneration) {
 			pm.latestStats = stats
+			return true
 		} else if !ok {
 			pm.statsIn = nil
 			pm.latestStats = process.EventStats{}
 		}
 	default:
 	}
-	hasChanged := false
-	for _, p := range pm.waitingProcess {
-		st := p.State()
-		if ctx.Err() != nil || st == process.Starting || st == process.Stopping {
-			continue
-		}
-		action, defaultCondition := stateTransitionAction(st)
-		cond := process.GetCondition(p, action, defaultCondition)
-		sc, ok := cond.(process.StateAwareCondition)
-		if !ok {
-			continue
-		}
-		if sc.MetByCurrentState(p, pm.sourceProcessUp, pm.latestStats) {
-			switch action {
-			case process.ActionStart, process.ActionRestart:
-				glog.Infof("ProcessManager: %s condition %s satisfied by current state, starting", p.Name(), cond)
-				pm.startProcess(ctx, p)
-			case process.ActionStop:
-				glog.Infof("ProcessManager: %s stop condition %s satisfied by current state", p.Name(), cond)
-				p.Stop()
-			}
-			hasChanged = true
-		}
-	}
-	if hasChanged {
-		pm.waitingProcess = pm.getWaitingProcesses()
-	}
+	return false
 }
 
-// stateTransitionAction returns how a process should transition its state, and when we would prefer it to.
-func stateTransitionAction(s process.State) (process.Action, process.Condition) {
-	switch s {
-	case process.Created:
-		return process.ActionStart, process.Immediate{}
-	case process.Dead:
-		return process.ActionRestart, process.Immediate{}
-	case process.Stopped:
-		return process.ActionRestart, process.Never{}
-	case process.Running:
-		return process.ActionStop, process.Never{}
-	default:
-		panic("unhandled default case")
+// reconcileWaiting evaluates persistent conditions against the latest snapshot.
+func (pm *ProcessManager) reconcileWaiting(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
 	}
+	pm.readLatestStats()
+	pm.forEachProcess(func(p process.Process) {
+		if ctx.Err() != nil {
+			return
+		}
+		action, cond := pm.nextCondition(p)
+		sc, ok := cond.(process.StateAwareCondition)
+		if !ok {
+			return
+		}
+		if action == process.ActionStop {
+			if sc.MetByCurrentState(p, pm.sourceProcessUp, pm.latestStats) {
+				glog.Infof("ProcessManager: %s stop condition %s satisfied by current state", p.Name(), cond)
+				pm.stopForCondition(p)
+			}
+		} else {
+			pm.queueStart(processStart{proc: p, condition: sc})
+		}
+	})
 }
 
 func (pm *ProcessManager) evalActions(ctx context.Context, ev event.Event) {
 	if ctx.Err() != nil {
 		return
 	}
-	pm.waitingProcess = pm.getWaitingProcesses()
-	if len(pm.waitingProcess) == 0 {
-		return
-	}
-
 	// This path observes transient process/plugin events (and resets composite
 	// event history). Clock readiness is evaluated only during reconciliation,
 	// using snapshots pushed after clock processing.
 	stats := process.EventStats{}
 
-	hasChanged := false
-
-	for _, p := range pm.waitingProcess {
-		st := p.State()
-		if ctx.Err() != nil || st == process.Starting || st == process.Stopping {
-			continue
+	pm.forEachProcess(func(p process.Process) {
+		if ctx.Err() != nil {
+			return
 		}
-		action, defaultCondition := stateTransitionAction(st)
-		switch action {
-		case process.ActionStart, process.ActionRestart:
-			if cond := process.GetCondition(p, action, defaultCondition); cond.Met(p, ev, stats) {
-				pm.startProcess(ctx, p)
-				hasChanged = true
-			} else {
+		action, cond := pm.nextCondition(p)
+		if cond == nil || !cond.Met(p, ev, stats) {
+			if cond != nil && action != process.ActionStop {
 				glog.Infof("ProcessManager: waiting to (re)start %s until %s", p.Name(), cond)
 			}
-		case process.ActionStop:
-			if cond := process.GetCondition(p, action, defaultCondition); cond.Met(p, ev, stats) {
-				glog.V(2).Infof("ProcessManager: stop condition met for %s (%s) on source=%s", p.Name(), cond, ev.Source)
-				p.Stop()
-				hasChanged = true
-			}
-		default:
-			continue
+			return
 		}
-	}
-	if hasChanged {
-		pm.waitingProcess = pm.getWaitingProcesses()
-	}
+		if action == process.ActionStop {
+			glog.V(2).Infof("ProcessManager: stop condition met for %s (%s) on source=%s", p.Name(), cond, ev.Source)
+			pm.stopForCondition(p)
+		} else {
+			pm.queueStart(processStart{proc: p})
+		}
+	})
 }
 
 func (pm *ProcessManager) handleProcessDown(ctx context.Context, ev event.Event) {
@@ -373,23 +537,21 @@ func (pm *ProcessManager) handleProcessDown(ctx context.Context, ev event.Event)
 			p.Name(), p.State(), ev.Source)
 		return
 	}
-	select {
-	case <-ctx.Done():
-		return
-	default:
+	if ctx.Err() == nil {
+		pm.queueRestart(p)
 	}
-	glog.Infof("restarting dead process %s", p.Name())
-	if done, starting := pm.starting.Load(p); starting {
-		// A child can die while its initial startup hook is still running.
-		select {
-		case <-done.(chan struct{}):
-		case <-ctx.Done():
-			return
-		}
+}
+
+// queueRestart delays same-tick recovery to avoid a tight loop on child launch failure.
+func (pm *ProcessManager) queueRestart(p process.Process) {
+	if pm.starts[p] != nil {
+		return // Completion handles a death during the startup hook.
 	}
-	if err := startProcessWithRetry(ctx, p, processRestartTimeout); err != nil {
-		glog.Errorf("failed to restart %s: %v", p.Name(), err)
+	s := processStart{proc: p, restart: true}
+	if tick, ok := pm.lastStart[p]; ok && tick == pm.startTick {
+		s.retryAt = pm.startTick + 1 // Start may return before the child actually launches.
 	}
+	pm.queueStart(s)
 }
 
 func (pm *ProcessManager) findProcess(ev event.Event) process.Process {

@@ -711,7 +711,7 @@ func (dn *Daemon) retireProfile() error {
 		go func() {
 			defer close(done)
 			dn.readyTracker.setConfig(false)
-			pm.installApply(dn.apply) // wait for the admitted process handler
+			pm.retireApply()
 			if lm := leap.GetManager(); lm != nil {
 				lm.RetireApply()
 			}
@@ -900,7 +900,11 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	}
 	pm.installApply(dn.apply) // the complete graph must precede the first producer
 	if startErr := pm.StartProcesses(dn.ctx); startErr != nil {
-		return startErr
+		var failures initialStartFailures
+		if !errors.As(startErr, &failures) || !dn.apply.Active() {
+			return startErr
+		}
+		glog.Errorf("PTP profile installed with startup errors; retrying on the reconciliation ticker: %v", startErr)
 	}
 	dn.hwconfigsMu.Lock()
 	dn.pluginManager.PopulateHwConfig(dn.hwconfigs)

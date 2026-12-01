@@ -23,6 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// runQueuedStarts drains eligible starts when tests drive the handlers without the event loop.
+func (pm *ProcessManager) runQueuedStarts(ctx context.Context) {
+	for s := pm.nextStart(ctx); s != nil; s = pm.nextStart(ctx) {
+		<-s.done
+		pm.finishStart(s)
+	}
+}
+
 func TestApplyGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -40,7 +48,7 @@ func TestApplyGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
 		pm.eventsIn <- old.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, Reset: true})
 		delayedReset := <-queue // was admitted by ProcessManager before retirement
 		retire()
-		pm.installApply(old) // join the admitted handler before rebuilding the graph
+		pm.retireApply()
 
 		waiter := &stubProcess{name: "waiter", conds: map[process.Action]process.Condition{
 			process.ActionStart: process.OnSourceQualified{ConfigName: ptp4lConfig},
@@ -163,6 +171,76 @@ func TestDaemonShutdownWaitsForRetirement(t *testing.T) {
 		finish()
 		<-done
 		require.Nil(t, dn.retiring)
+	})
+}
+
+// TestStartFailureRetriesOnlyOnTicker also checks that recovery leaves healthy processes running.
+func TestStartFailureRetriesOnlyOnTicker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		failed := &stubProcess{name: event.Ptp4lProcessName, cfgName: ptp4lConfig, startErr: assert.AnError}
+		healthy := &stubProcess{name: event.Phc2SysProcessName}
+		stats := make(chan process.EventStats, 1)
+		in, out := make(chan event.Event, 1), make(chan event.Event, 1)
+		pm := &ProcessManager{process: []process.Process{failed, healthy}, eventsIn: in, eventsOut: out, statsIn: stats}
+		require.ErrorIs(t, pm.StartProcesses(ctx), assert.AnError)
+		require.Equal(t, 1, failed.Starts())
+
+		stats <- process.EventStats{}
+		in <- event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, Data: &event.OffsetData{Offset: 5}}
+		time.Sleep(waitingProcessReconcileInterval - time.Millisecond)
+		synctest.Wait()
+		require.Len(t, out, 1, "telemetry still reaches the clock")
+		require.Equal(t, 1, failed.Starts(), "neither events nor snapshots may retry a failed start")
+
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, 2, failed.Starts(), "a failed retry stays pending for the next tick")
+		failed.mu.Lock()
+		failed.startErr = nil
+		failed.mu.Unlock()
+		time.Sleep(2 * waitingProcessReconcileInterval)
+		synctest.Wait()
+		require.Equal(t, process.Running, failed.State())
+		require.Equal(t, 3, failed.Starts())
+		require.Equal(t, 1, healthy.Starts(), "retry must not rebuild the profile")
+		require.Zero(t, healthy.Stops())
+	})
+}
+
+// TestRetirementJoinsStartupAndDiscardsRetries covers a startup hook that outlasts the retire timeout.
+func TestRetirementJoinsStartupAndDiscardsRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		applyCtx, cancelApply := context.WithCancel(ctx)
+		defer cancelApply()
+		apply := &event.Apply{Generation: 1, Context: applyCtx}
+		failed := &stubProcess{name: event.Ptp4lProcessName, startErr: assert.AnError}
+		active := &blockedSyncProcess{stubProcess: stubProcess{name: event.DpllProcessName},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		finish := sync.OnceFunc(func() { close(active.release) })
+		defer finish()
+		pm := &ProcessManager{process: []process.Process{failed, active},
+			clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil, nil)}
+		pm.installApply(apply)
+		dn := &Daemon{apply: apply, cancelApply: cancelApply, processManager: pm, readyTracker: &ReadyTracker{}}
+		started := make(chan error, 1)
+		go func() { started <- pm.StartProcesses(ctx) }()
+		<-active.entered
+
+		dn.applyMu.Lock()
+		defer dn.applyMu.Unlock()
+		require.ErrorContains(t, dn.retireProfile(), "timed out retiring")
+		require.ErrorIs(t, <-started, context.Canceled)
+		require.Zero(t, active.Stops(), "retirement must join the startup hook before stopping the graph")
+		finish()
+		require.NoError(t, dn.retireProfile())
+		time.Sleep(waitingProcessReconcileInterval)
+		synctest.Wait()
+		require.Equal(t, 1, active.Stops())
+		require.Equal(t, 1, failed.Starts(), "a retired process must not be retried")
 	})
 }
 
@@ -298,6 +376,7 @@ func TestSourceQualificationStartupAndRestart(t *testing.T) {
 	require.Zero(t, waiter.Starts())
 	setQualified(true)
 	ct.pm.reconcileWaiting(context.Background())
+	ct.pm.runQueuedStarts(ct.ctx)
 	require.Equal(t, 1, waiter.Starts())
 	setQualified(false)
 	ct.pm.reconcileWaiting(context.Background())
@@ -307,6 +386,10 @@ func TestSourceQualificationStartupAndRestart(t *testing.T) {
 	waiter.state = process.Dead
 	waiter.mu.Unlock()
 	ct.pm.handleProcessDown(context.Background(), event.ProcessStatusEvent(event.TS2PHC, "ts2phc.0.config", event.TBC, "", PtpProcessDown))
+	ct.pm.runQueuedStarts(ct.ctx)
+	require.Equal(t, 1, waiter.Starts(), "an exit in the same tick waits before restarting")
+	ct.pm.startTick++
+	ct.pm.runQueuedStarts(ct.ctx)
 	require.Equal(t, 2, waiter.Starts())
 }
 
@@ -415,9 +498,11 @@ func TestStatsUpdatesUseNewestQueuedStateForPluginReconciliation(t *testing.T) {
 	updates <- degraded
 	pm.evalActions(context.Background(), event.PluginEvent("plugin", "ready"))
 	pm.reconcileWaiting(context.Background())
+	pm.runQueuedStarts(context.Background())
 	assert.Zero(t, waiter.Starts(), "a newer pushed degradation must override the previously cached LOCKED state")
 	updates <- ready
 	pm.reconcileWaiting(context.Background())
+	pm.runQueuedStarts(context.Background())
 	assert.Equal(t, 1, waiter.Starts())
 }
 

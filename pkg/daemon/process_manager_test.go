@@ -14,6 +14,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clockmgr"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/ipc"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser"
 	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
@@ -222,9 +223,7 @@ func (c *ConditionsTester) AddProcess(p process.Process) *stubProcess {
 }
 
 func (c *ConditionsTester) StartPM() {
-	c.pm.processOnce.Do(func() {
-		go c.pm.processEvents(c.ctx)
-	})
+	c.pm.startEvents(c.ctx)
 }
 
 func (c *ConditionsTester) StartCM() {
@@ -256,7 +255,7 @@ func (c *ConditionsTester) Start() {
 }
 
 func (c *ConditionsTester) StartProcesses() {
-	c.pm.StartProcesses(c.ctx)
+	require.NoError(c.t, c.pm.StartProcesses(c.ctx))
 }
 
 func (c *ConditionsTester) sendEvent(ev event.Event) {
@@ -667,12 +666,62 @@ func TestStartProcesses_ContinuesAfterStartFailure(t *testing.T) {
 		pm := &ProcessManager{process: []process.Process{first, second, healthy, delayed}}
 
 		err := pm.StartProcesses(ctx)
+		var failures initialStartFailures
+		require.ErrorAs(t, err, &failures)
 		require.ErrorContains(t, err, "second start failure")
 		assert.ErrorContains(t, err, "first start failure")
 		assert.ErrorContains(t, err, "ptp4l["+first.ConfigName()+"]")
 		assert.ErrorContains(t, err, "ptp4l["+second.ConfigName()+"]")
+		assert.Equal(t, 1, first.Starts())
+		assert.Equal(t, 1, second.Starts())
 		assert.Equal(t, 1, healthy.Starts())
 		assert.Zero(t, delayed.Starts())
+	})
+}
+
+type blockedSyncProcess struct {
+	stubProcess
+	entered chan struct{}
+	release chan struct{}
+}
+
+// SyncInitialState simulates a hardware read that blocks until the test releases it.
+func (p *blockedSyncProcess) SyncInitialState() {
+	close(p.entered)
+	<-p.release
+}
+
+// TestSlowStartupKeepsForwardingSourceRoles guards against dropping a SLAVE event when startup stalls.
+func TestSlowStartupKeepsForwardingSourceRoles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := &stubProcess{name: event.Ptp4lProcessName, cfgName: ptp4lConfig}
+		blocker := &blockedSyncProcess{stubProcess: stubProcess{name: event.DpllProcessName},
+			entered: make(chan struct{}), release: make(chan struct{})}
+		finish := sync.OnceFunc(func() { close(blocker.release) })
+		defer finish()
+		in, out := make(chan event.Event, 100), make(chan event.Event, 101)
+		pm := &ProcessManager{process: []process.Process{first, blocker}, eventsIn: in, eventsOut: out}
+		p := &ptpProcess{ExecProcess: ExecProcess{name: first.Name(), configName: first.ConfigName(), eventCh: in},
+			sourceQualification: &sourceQualificationRuntime{generation: 1}}
+		started := make(chan error, 1)
+		go func() { started <- pm.StartProcesses(ctx) }()
+		<-blocker.entered
+		require.Equal(t, 1, first.Starts())
+		for range cap(in) {
+			p.forwardSourceData(&parser.Metrics{Iface: "master", Offset: 5, ServoState: "s2"}, nil)
+			synctest.Wait()
+		}
+		p.forwardSourceData(nil, &parser.PTPEvent{Iface: "tr0", Role: parserconstants.PortRoleSlave})
+		synctest.Wait()
+		require.Len(t, out, cap(in)+1, "a blocked initial hardware read must not fill the inbox")
+		for range cap(in) {
+			<-out
+		}
+		require.NotNil(t, (<-out).Data.(*event.PTPSourceObservation).PortRole)
+		finish()
+		require.NoError(t, <-started)
 	})
 }
 
@@ -1368,6 +1417,7 @@ func TestReconcileWaiting_StartsWaiterWhenSourceAlreadyUp(t *testing.T) {
 
 	// No up event is ever sent: the waiter missed the transient event.
 	ct.pm.reconcileWaiting(ct.ctx)
+	ct.pm.runQueuedStarts(ct.ctx)
 
 	assert.Equal(t, 1, pmc.Starts(), "stranded pmc must be started by reconcile")
 	assert.Equal(t, 0, ptp4l.Starts())
