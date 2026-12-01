@@ -327,8 +327,7 @@ func New(
 	handlerEvents := make(chan event.Event, 100)
 	ctx, cancel := context.WithCancel(context.Background())
 	cache := ipc.NewCache(100)
-	clockManager := clockmgr.Init(nodeName, handlerEvents, Offset, ClockState, ClockClassMetrics, cache)
-	clockManager.SetProcessUpdateChannel(eventChannel)
+	clockManager := clockmgr.Init(nodeName, handlerEvents, eventChannel, Offset, ClockState, ClockClassMetrics, cache)
 	pm := &ProcessManager{
 		process:   nil,
 		eventsIn:  eventChannel,
@@ -536,6 +535,7 @@ func (dn *Daemon) cleanupTempFiles() error {
 
 // ProfileTopology describes the profiles which make up a PTPConfig
 type ProfileTopology struct {
+	profiles                []ptpv1.PtpProfile
 	phc2sysProfiles         []string
 	ntpFailOverProfileNames []string
 	profileRunID            map[string]int
@@ -559,6 +559,16 @@ func (t *ProfileTopology) isHAMember(profileName string) bool {
 // haMemberNames returns the member profile names across all HA profiles.
 func (t *ProfileTopology) haMemberNames() []string {
 	return t.haMembers
+}
+
+// findProfile returns the applied node profile with the given name, or nil.
+func (t *ProfileTopology) findProfile(name string) *ptpv1.PtpProfile {
+	for i := range t.profiles {
+		if getProfileName(&t.profiles[i]) == name {
+			return &t.profiles[i]
+		}
+	}
+	return nil
 }
 
 func (t *ProfileTopology) controlledBy(nodeProfile *ptpv1.PtpProfile) string {
@@ -591,9 +601,10 @@ func listHAMemberProfiles(nodeProfile *ptpv1.PtpProfile) []string {
 	return haProfiles
 }
 
-// NewProfileTopology returns the ProfileTopology for a set of PTP profiles
+// NewProfileTopology retains the supplied profiles so lookups see in-place interface resolution.
 func NewProfileTopology(nodeProfiles []ptpv1.PtpProfile) (ProfileTopology, error) {
 	result := ProfileTopology{
+		profiles:            nodeProfiles,
 		profileRunID:        map[string]int{},
 		controllingProfiles: map[string]string{},
 	}
@@ -876,7 +887,7 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 
 	// Assemble the HA profile into a composite clock from its member profiles.
 	if topology.haProfile != "" {
-		if err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology, profiles); err != nil {
+		if err = dn.assembleHAClock(topology.haProfile, topology.haMembers, &topology); err != nil {
 			return fmt.Errorf("failed to assemble HA clock for profile %s: %w", topology.haProfile, err)
 		}
 	}
@@ -1122,8 +1133,8 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 // registered with the clock manager (keyed by phc2sys.{runID}.config, which carries
 // the source-selection events); member ptp4l events route to it via its member
 // configs, so members publish no standalone node sync state.
-func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, topology *ProfileTopology, profiles []ptpv1.PtpProfile) error {
-	haProfile := findProfile(profiles, haProfileName)
+func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, topology *ProfileTopology) error {
+	haProfile := topology.findProfile(haProfileName)
 	if haProfile == nil {
 		return fmt.Errorf("HA profile %q not found", haProfileName)
 	}
@@ -1134,7 +1145,7 @@ func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, to
 
 	var members []clock.HAMember
 	for _, memberName := range memberNames {
-		memberProfile := findProfile(profiles, memberName)
+		memberProfile := topology.findProfile(memberName)
 		memberRunID, hasRunID := topology.profileRunID[memberName]
 		if memberProfile == nil || !hasRunID {
 			glog.Warningf("HA profile %q references member profile %q which is not applied; skipping it", haProfileName, memberName)
@@ -1172,16 +1183,6 @@ func (dn *Daemon) assembleHAClock(haProfileName string, memberNames []string, to
 		return fmt.Errorf("failed to register HA clock for profile %s: %v", haProfileName, err)
 	}
 	glog.Infof("Registered HA clock %s composing %d member(s) for profile %s", haCfgName, len(members), haProfileName)
-	return nil
-}
-
-// findProfile returns the applied node profile with the given name, or nil.
-func findProfile(profiles []ptpv1.PtpProfile, name string) *ptpv1.PtpProfile {
-	for i := range profiles {
-		if getProfileName(&profiles[i]) == name {
-			return &profiles[i]
-		}
-	}
 	return nil
 }
 

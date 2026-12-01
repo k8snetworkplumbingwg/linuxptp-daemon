@@ -16,7 +16,7 @@ import (
 func TestSourceQualificationSnapshots(t *testing.T) {
 	// Reset/remove touch shared debug state, so keep this test serial.
 	// Source readiness is retained in snapshots but does not imply aggregate lock.
-	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)
 	set := qualificationPublisher(t, m)
 	set(true)
 	stats := receiveStatsSnapshot(t, m.StatsUpdatesCh())
@@ -72,7 +72,7 @@ func TestSourceQualificationEventRoundTrip(t *testing.T) {
 	// Queued observations are not readiness until the clock evaluates them;
 	// an averaged offset must not be counted as a fresh qualification sample.
 	events := make(chan event.Event, 2)
-	m := clockmgr.Init("test", events, nil, nil, nil, nil)
+	m := clockmgr.Init("test", events, nil, nil, nil, nil, nil)
 	qualificationPublisher(t, m)
 	generation, err := m.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0"}, utils.QualificationConfig{
 		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 2, DisqualifiedSamples: 1})
@@ -110,7 +110,7 @@ func TestSourceQualificationEventRoundTrip(t *testing.T) {
 }
 
 func TestSourceTransitionsDuringApply(t *testing.T) {
-	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)
 	qualificationPublisher(t, m)
 	generation, err := m.ConfigureSourceQualification("ptp4l.0.config", []string{"tr0", "tr1"}, utils.QualificationConfig{
 		QualifiedThreshold: 100, DisqualifiedThreshold: 200, QualifiedSamples: 1, DisqualifiedSamples: 1})
@@ -143,7 +143,7 @@ func TestSourceTransitionsDuringApply(t *testing.T) {
 }
 
 func TestSourceTransitionRejectsOldQualificationGeneration(t *testing.T) {
-	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)
 	qualificationPublisher(t, m)
 	old, exists := m.SourceQualification("ptp4l.0.config")
 	require.True(t, exists)
@@ -161,9 +161,8 @@ func TestSourceTransitionRejectsOldQualificationGeneration(t *testing.T) {
 }
 
 func TestSourceQualificationProcessUpdates(t *testing.T) {
-	m := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
 	updates := make(chan event.Event, 1)
-	m.SetProcessUpdateChannel(updates)
+	m := clockmgr.Init("test", make(chan event.Event), updates, nil, nil, nil, nil)
 	set := qualificationPublisher(t, m)
 	set(false)
 	select {

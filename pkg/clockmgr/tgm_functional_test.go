@@ -13,7 +13,7 @@ import (
 
 func TestTGMClassOnlyHoldoverMetric(t *testing.T) {
 	classes := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_tgm_class"}, []string{processLabel, nodeLabel, configLabel})
-	manager := Init("node", make(chan event.Event), nil, nil, classes, nil)
+	manager := Init("node", make(chan event.Event), nil, nil, nil, classes, nil)
 	gm, err := clock.NewGM("ts2phc.0.config", func() int { return 37 }, &pmc.MockClient{})
 	require.NoError(t, err)
 	require.NoError(t, manager.AddClock(gm))

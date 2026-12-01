@@ -151,7 +151,7 @@ func NewCondiitonsTester(t *testing.T, clockType event.ClockType, cfgNames ...st
 		clockBarrier: make(chan struct{}, 1),
 	}
 
-	cm := clockmgr.Init("test-node", handler, nil, nil, nil, nil)
+	cm := clockmgr.Init("test-node", handler, nil, nil, nil, nil, nil)
 	pm := c.pm
 	pm.clockMgr = cm
 	pm.statsIn = cm.StatsUpdatesCh()
@@ -565,7 +565,7 @@ func TestForwardEvents_ProcessStatusDownDeadRestarts(t *testing.T) {
 func TestForwardEvents_Phc2sysDownEmitsOSClockFreerun(t *testing.T) {
 	ct := NewCondiitonsTester(t, event.BC)
 	cache := ipc.NewCache(20)
-	ct.cm = clockmgr.Init("test-node", ct.pm.eventsOut, nil, nil, nil, cache)
+	ct.cm = clockmgr.Init("test-node", ct.pm.eventsOut, nil, nil, nil, nil, cache)
 	ct.pm.clockMgr = ct.cm
 	ct.pm.statsIn = ct.cm.StatsUpdatesCh()
 	const cfg = "phc2sys.0.config"

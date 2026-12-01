@@ -25,7 +25,7 @@ func receiveStatsSnapshot(t *testing.T, updates <-chan process.EventStats) proce
 }
 
 func TestStatsUpdatesPushUnchangedStates(t *testing.T) {
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	updates := m.StatsUpdatesCh()
 	assert.Equal(t, updates, m.StatsUpdatesCh(), "there is one manager channel, not a subscription per reader")
 	initial := receiveStatsSnapshot(t, updates)
@@ -45,7 +45,7 @@ func TestStatsUpdatesPushUnchangedStates(t *testing.T) {
 }
 
 func TestStatsUpdatesRetainLatestForSlowOrLateManager(t *testing.T) {
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{MaxOffsetThreshold: 100, MinOffsetThreshold: -100})
 	require.NoError(t, err)
 	require.NoError(t, m.AddClock(bc))
@@ -71,7 +71,7 @@ func TestStatsUpdatesRetainLatestForSlowOrLateManager(t *testing.T) {
 
 func TestStatsUpdatesPushProcessedWindowSnapshots(t *testing.T) {
 	events := make(chan event.Event, 2)
-	m := clockmgr.Init("test-node", events, nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", events, nil, nil, nil, nil, nil)
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{MaxOffsetThreshold: 100, MinOffsetThreshold: -100})
 	require.NoError(t, err)
 	require.NoError(t, m.AddClock(bc))
@@ -96,7 +96,7 @@ func TestStatsUpdatesPushProcessedWindowSnapshots(t *testing.T) {
 }
 
 func TestStatsUpdatesPushInvalidations(t *testing.T) {
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	require.NoError(t, m.AddClock(bc))

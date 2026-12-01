@@ -276,7 +276,7 @@ func TestEventHandler_ProcessEvents(t *testing.T) {
 	}
 
 	eChannel := make(chan event.Event, 100)
-	eventManager := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
+	eventManager := clockmgr.Init("node", eChannel, nil, nil, nil, nil, nil)
 	startLeapManager(t)
 	startEventProcessor(t, eventManager)
 	gmClk, err := clock.NewGM("ts2phc.0.config", leap.GetUtcOffset, pmcMock)
@@ -371,7 +371,7 @@ func TestTBCClockClassThroughProcessEvents(t *testing.T) {
 		prometheus.GaugeOpts{Name: "test_tbc_transition_clock_class", Help: testHelpStr},
 		[]string{"process", "config", "node"},
 	)
-	eventManager := clockmgr.Init("testnode", eChannel, nil, nil, clockClassGauge, nil)
+	eventManager := clockmgr.Init("testnode", eChannel, nil, nil, nil, clockClassGauge, nil)
 	startEventProcessor(t, eventManager)
 
 	tbcClk, err := clock.NewTBC(testBCCfgPTP4l, leap.GetUtcOffset, pmcMock, "ptp4.1.config")
@@ -523,7 +523,7 @@ func TestTBCClockClassMetric(t *testing.T) {
 	)
 
 	eChannel := make(chan event.Event, 100)
-	eventManager := clockmgr.Init("testnode", eChannel, offsetGauge, clockStateGauge, clockClassGauge, nil)
+	eventManager := clockmgr.Init("testnode", eChannel, nil, offsetGauge, clockStateGauge, clockClassGauge, nil)
 	startEventProcessor(t, eventManager)
 
 	tbcClk, err := clock.NewTBC(testBCCfgPTP4l, leap.GetUtcOffset, pmcMock, "ptp4.1.config")
@@ -702,7 +702,7 @@ func TestMultiClockIPCIsolation(t *testing.T) {
 
 	cache := ipc.NewCache(100)
 	eChannel := make(chan event.Event, 100)
-	eventManager := clockmgr.Init("node", eChannel, offsetGauge, clockStateGauge, clockClassGauge, cache)
+	eventManager := clockmgr.Init("node", eChannel, nil, offsetGauge, clockStateGauge, clockClassGauge, cache)
 	startEventProcessor(t, eventManager)
 
 	socketCh, cleanup := startIPCSocketListener(t, cache)
@@ -1030,7 +1030,7 @@ func TestOverallClockStateIntegration(t *testing.T) {
 
 	cache := ipc.NewCache(100)
 	eChannel := make(chan event.Event, 100)
-	eventManager := clockmgr.Init("node", eChannel, offsetGauge, clockStateGauge, clockClassGauge, cache)
+	eventManager := clockmgr.Init("node", eChannel, nil, offsetGauge, clockStateGauge, clockClassGauge, cache)
 	startEventProcessor(t, eventManager)
 
 	socketCh, cleanup := startIPCSocketListener(t, cache)
@@ -1246,7 +1246,7 @@ func TestSyncEIPCIntegration(t *testing.T) {
 
 	cache := ipc.NewCache(100)
 	eChannel := make(chan event.Event, 100)
-	eventManager := clockmgr.Init("node", eChannel, offsetGauge, clockStateGauge, clockClassGauge, cache)
+	eventManager := clockmgr.Init("node", eChannel, nil, offsetGauge, clockStateGauge, clockClassGauge, cache)
 	startEventProcessor(t, eventManager)
 
 	socketCh, cleanup := startIPCSocketListener(t, cache)
@@ -1352,7 +1352,7 @@ func TestApplyingAcceptsCurrentDPLLEvidence(t *testing.T) {
 	const cfg = "ptp4l.0.config"
 
 	eChannel := make(chan event.Event, 10)
-	em := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
+	em := clockmgr.Init("node", eChannel, nil, nil, nil, nil, nil)
 	apply := &event.Apply{Generation: 2, Context: context.Background()}
 	em.SetApply(apply)
 

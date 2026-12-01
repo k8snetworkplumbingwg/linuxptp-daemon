@@ -102,7 +102,7 @@ func TestClockManager_EmitsClockProvidedOffsetMetric(t *testing.T) {
 		prometheus.GaugeOpts{Name: "tbc_test_offset_ns"},
 		[]string{fromLabel, processLabel, nodeLabel, ifaceLabel},
 	)
-	cm := Init(nodeName, make(chan event.Event), offsetMetric, nil, nil, nil)
+	cm := Init(nodeName, make(chan event.Event), nil, offsetMetric, nil, nil, nil)
 	clk := &fixedOffsetMetricClock{
 		cfgName:   cfgName,
 		clockType: event.GM,
@@ -143,7 +143,7 @@ func TestClockManagerResetDeletesAggregateTBCOffsetMetric(t *testing.T) {
 		prometheus.GaugeOpts{Name: "tbc_reset_test_offset_ns"},
 		[]string{fromLabel, processLabel, nodeLabel, ifaceLabel},
 	)
-	cm := Init(nodeName, make(chan event.Event), offsetMetric, nil, nil, nil)
+	cm := Init(nodeName, make(chan event.Event), nil, offsetMetric, nil, nil, nil)
 	tbc, err := clock.NewTBC(cfgName, cm.GetUtcOffset, &pmc.MockClient{}, "")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(tbc))
@@ -205,7 +205,7 @@ func (m *ClockManager) GetPTPState(source event.EventSource, cfgName string) eve
 }
 
 func TestClockManager_AddHAClock(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	th := event.PtpClockThreshold{MaxOffsetThreshold: 100, MinOffsetThreshold: -100}
 	bc1, err := clock.NewBC("ptp4l.0.config", false, th)
 	require.NoError(t, err)
@@ -236,7 +236,7 @@ func TestClockManager_HAClockClassPerMember(t *testing.T) {
 		[]string{"process", nodeLabel, configLabel})
 
 	evCh := make(chan event.Event, 10)
-	cm := Init("test-node", evCh, nil, nil, clockClassMetric, nil)
+	cm := Init("test-node", evCh, nil, nil, nil, clockClassMetric, nil)
 
 	th := event.PtpClockThreshold{MaxOffsetThreshold: 100, MinOffsetThreshold: -100}
 	bc1, err := clock.NewBC("ptp4l.0.config", false, th)
@@ -278,7 +278,7 @@ func TestClockManager_HAClockClassPerMember(t *testing.T) {
 }
 
 func TestClockManager_GetDataAndPTPState(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	oc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	err = cm.AddClock(oc)
@@ -306,7 +306,7 @@ func TestClockManager_GetDataAndPTPState(t *testing.T) {
 
 func TestClockManager_EmitClockClassAndIPCCache(t *testing.T) {
 	cache := ipc.NewCache(10)
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, cache)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, cache)
 	assert.Equal(t, cache, cm.ipcCache)
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, false, event.PtpClockThreshold{})
 	require.NoError(t, err)
@@ -336,7 +336,7 @@ func TestClockManager_EmitClockClassAndIPCCache(t *testing.T) {
 
 func TestClockManager_EmitClockClassAndIPCCach_OC(t *testing.T) {
 	cache := ipc.NewCache(10)
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, cache)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, cache)
 	assert.Equal(t, cache, cm.ipcCache)
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{})
 	require.NoError(t, err)
@@ -365,7 +365,7 @@ func TestClockManager_EmitClockClassAndIPCCach_OC(t *testing.T) {
 }
 
 func TestClockManager_SnapshotStatsPrefersMatchingProcess(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	bc1, err := clock.NewBC("ptp4l.0.config", true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	err = cm.AddClock(bc1)
@@ -399,7 +399,7 @@ func TestClockManager_SnapshotStatsPrefersMatchingProcess(t *testing.T) {
 }
 
 func TestClockManager_PHC2SYS_ReturnedViaProcessData(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	clk, err := clock.NewBC("ptp4l.0.config", true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	err = cm.AddClock(clk)
@@ -447,7 +447,7 @@ func TestClockManager_PHC2SYS_ReturnedViaProcessData(t *testing.T) {
 
 func TestClockManager_PHC2SYS_ProcessEventsLoop(t *testing.T) {
 	evCh := make(chan event.Event, 10)
-	cm := Init("test-node", evCh, nil, nil, nil, nil)
+	cm := Init("test-node", evCh, nil, nil, nil, nil, nil)
 	oc, err := clock.NewBC("ptp4l.0.config", true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	err = cm.AddClock(oc)
@@ -486,7 +486,7 @@ func TestClockManager_PHC2SYS_ProcessEventsLoop(t *testing.T) {
 }
 
 func TestClockManager_PHC2SYS_SharedAcrossMultipleClocks(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 
 	clk1, err := clock.NewBC("ptp4l.0.config", true, event.PtpClockThreshold{})
 	require.NoError(t, err)
@@ -534,7 +534,7 @@ func TestClockManager_PHC2SYS_SharedAcrossMultipleClocks(t *testing.T) {
 }
 
 func TestClockManager_PHC2SYS_SnapshotStatsWithoutWindow(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	clk, err := clock.NewBC("ptp4l.0.config", true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	err = cm.AddClock(clk)
@@ -576,7 +576,7 @@ func TestClockManager_PHC2SYS_SnapshotStatsWithoutWindow(t *testing.T) {
 }
 
 func TestClockManager_PHC2SYS_RemoveAllClocksResetsData(t *testing.T) {
-	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	cm := Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	clk, err := clock.NewBC("ptp4l.1.config", true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	err = cm.AddClock(clk)

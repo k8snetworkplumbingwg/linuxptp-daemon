@@ -47,7 +47,7 @@ func newProcessMetricManager(t *testing.T, clockType event.ClockType) (*ClockMan
 	gauge := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_process_clock_state"},
 		[]string{processLabel, nodeLabel, ifaceLabel})
 	// Process state must be exported even without an offset collector.
-	cm := Init("testnode", make(chan event.Event), nil, gauge, nil, nil)
+	cm := Init("testnode", make(chan event.Event), nil, nil, gauge, nil, nil)
 	var clk clock.Clock
 	var err error
 	switch clockType {

@@ -17,7 +17,7 @@ func newNumericMetricManager(t *testing.T) *ClockManager {
 	t.Cleanup(func() { prometheus.DefaultRegisterer = previous })
 	offset := prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "test_process_offset_ns"},
 		[]string{fromLabel, processLabel, nodeLabel, ifaceLabel})
-	return Init("testnode", make(chan event.Event), offset, nil, nil, nil)
+	return Init("testnode", make(chan event.Event), nil, offset, nil, nil, nil)
 }
 
 func TestDPLLStatusMetrics(t *testing.T) {

@@ -31,7 +31,7 @@ func osClockMessages(cache *ipc.Cache) []ipc.Message {
 
 func TestOSClock_FilteredSnapshotsAndE3(t *testing.T) {
 	cache := ipc.NewCache(100)
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, cache)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, cache)
 	m.ConfigureOSClockFilter(clock.OSClockFilterConfig{InSyncThreshold: 50, OutOfSyncThreshold: 100, Samples: 2})
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, false, event.PtpClockThreshold{MinOffsetThreshold: -100, MaxOffsetThreshold: 100})
 	require.NoError(t, err)
@@ -74,7 +74,7 @@ func TestOSClock_FilteredSnapshotsAndE3(t *testing.T) {
 
 func TestOSClock_Phc2sysDownEmitsFreerun(t *testing.T) {
 	cache := ipc.NewCache(20)
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, cache)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, cache)
 	m.ConfigureOSClockFilter(clock.OSClockFilterConfig{InSyncThreshold: 50, OutOfSyncThreshold: 100, Samples: 2})
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, false, event.PtpClockThreshold{MinOffsetThreshold: -100, MaxOffsetThreshold: 100})
 	require.NoError(t, err)
@@ -108,7 +108,7 @@ func TestOSClock_ReportsWithoutRegisteredClocksAndAfterReset(t *testing.T) {
 	for _, source := range []event.EventSource{event.PHC2SYS, event.CHRONYD} {
 		t.Run(string(source), func(t *testing.T) {
 			cache := ipc.NewCache(20)
-			m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, cache)
+			m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, cache)
 			m.ConfigureOSClockFilter(clock.OSClockFilterConfig{InSyncThreshold: 50, OutOfSyncThreshold: 100, Samples: 1})
 			ev := event.Event{Source: source, CfgName: "phc2sys.0.config", IFace: parserconstants.ClockRealTime, Data: &event.OffsetData{State: event.PTP_LOCKED, Offset: 10}}
 			m.ProcessEvent(ev)
@@ -134,7 +134,7 @@ func TestOSClock_ReportsWithoutRegisteredClocksAndAfterReset(t *testing.T) {
 }
 
 func TestStatsUpdates_HAMemberSourceIdentity(t *testing.T) {
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	th := event.PtpClockThreshold{MinOffsetThreshold: -100, MaxOffsetThreshold: 100}
 	first, err := clock.NewBC("ptp4l.0.config", false, th)
 	require.NoError(t, err)
@@ -162,7 +162,7 @@ func TestStatsUpdates_HAMemberSourceIdentity(t *testing.T) {
 }
 
 func TestStatsUpdates_WindowAvailabilityIsIndependentOfSource(t *testing.T) {
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	bc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{})
 	require.NoError(t, err)
 	require.NoError(t, m.AddClock(bc))
@@ -187,7 +187,7 @@ func TestStatsUpdates_WindowAvailabilityIsIndependentOfSource(t *testing.T) {
 func TestOSClock_UnchangedSamplesDoNotFallThrough(t *testing.T) {
 	for _, source := range []event.EventSource{event.PHC2SYS, event.CHRONYD} {
 		t.Run(string(source), func(t *testing.T) {
-			m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+			m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 			m.ConfigureOSClockFilter(clock.OSClockFilterConfig{InSyncThreshold: 50, OutOfSyncThreshold: 100, Samples: 2})
 			bc, err := clock.NewBC(testClockmgrPtp4lConfig, true, event.PtpClockThreshold{MinOffsetThreshold: -100, MaxOffsetThreshold: 100})
 			require.NoError(t, err)
@@ -207,7 +207,7 @@ func TestOSClock_UnchangedSamplesDoNotFallThrough(t *testing.T) {
 }
 
 func TestOSClock_HASelectionContinuesToHAClock(t *testing.T) {
-	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil)
+	m := clockmgr.Init("test-node", make(chan event.Event), nil, nil, nil, nil, nil)
 	th := event.PtpClockThreshold{MinOffsetThreshold: -100, MaxOffsetThreshold: 100}
 	first, err := clock.NewBC("ptp4l.0.config", false, th)
 	require.NoError(t, err)

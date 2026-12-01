@@ -35,7 +35,8 @@ func newSourceTestProcess(t *testing.T) (*ptpProcess, *clockmgr.ClockManager) {
 		"clockType": TBC, "leadingInterface": "eno5", "clockId[eno5]": "123456789", "inSyncConditionThreshold": "100",
 	}, PtpClockThreshold: &ptpv1.PtpClockThreshold{PtpSourceQualifiedSamples: utils.ToPtr(int64(1))}}
 	events := make(chan event.Event, 100)
-	cm := clockmgr.Init("test", events, nil, nil, nil, nil)
+	updates := make(chan event.Event, 1)
+	cm := clockmgr.Init("test", events, updates, nil, nil, nil, nil)
 	clk, err := clock.NewTBC(sourceTestConfig, cm.GetUtcOffset, &pmc.MockClient{}, "ptp4l.1.config")
 	require.NoError(t, err)
 	clk.SetConfiguredLeadingInterface("eno5")
@@ -51,7 +52,7 @@ func newSourceTestProcess(t *testing.T) (*ptpProcess, *clockmgr.ClockManager) {
 	policy, err := resolveSourceQualificationPolicy(profile)
 	require.NoError(t, err)
 	require.NoError(t, p.configureSourceQualification(policy))
-	startQualificationClock(t, cm, p)
+	startQualificationClock(t, cm, p, updates)
 	return p, cm
 }
 

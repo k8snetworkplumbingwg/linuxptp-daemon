@@ -32,7 +32,7 @@ func TestApplyGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
 		old := &event.Apply{Generation: 1, Context: oldCtx}
 		current := &event.Apply{Generation: 2, Context: ctx}
 		queue := make(chan event.Event, 4)
-		cm := clockmgr.Init("test", queue, nil, nil, nil, nil)
+		cm := clockmgr.Init("test", queue, nil, nil, nil, nil, nil)
 		stats := make(chan process.EventStats, 1)
 		pm := &ProcessManager{eventsIn: make(chan event.Event, 4), eventsOut: queue, statsIn: stats}
 		pm.installApply(old)
@@ -84,7 +84,8 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		apply := &event.Apply{Generation: 1, Context: ctx}
-		cm := clockmgr.Init("test", make(chan event.Event, 4), nil, nil, nil, nil)
+		updates := make(chan event.Event, 1)
+		cm := clockmgr.Init("test", make(chan event.Event, 4), updates, nil, nil, nil, nil)
 		pm := &ProcessManager{clockMgr: cm}
 		dn := &Daemon{apply: apply, cancelApply: cancel, ctx: context.Background(), nextApply: 1, processManager: pm,
 			readyTracker: &ReadyTracker{}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
@@ -114,8 +115,6 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 			}),
 		}
 		pm.process = []process.Process{p}
-		updates := make(chan event.Event, 1)
-		cm.SetProcessUpdateChannel(updates)
 		send := func(observation *event.PTPSourceObservation) {
 			observation.Generation = qlf
 			cm.ProcessEvent(apply.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, IFace: "tr0", Data: observation}))
@@ -150,7 +149,7 @@ func TestDaemonShutdownWaitsForRetirement(t *testing.T) {
 		finish := sync.OnceFunc(func() { close(retiring) })
 		defer finish()
 		dn := &Daemon{ptpUpdate: &LinuxPTPConfUpdate{}, stopCh: stop, cancel: cancel, retiring: retiring,
-			processManager: &ProcessManager{clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil)}}
+			processManager: &ProcessManager{clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil, nil)}}
 		go func() { defer close(done); dn.Run(ctx) }()
 		close(stop)
 		synctest.Wait()
@@ -170,7 +169,7 @@ func TestDaemonShutdownWaitsForRetirement(t *testing.T) {
 func TestFailedHardwareUpdateBlocksPTPApply(t *testing.T) {
 	hardwareconfig.SetupMockDpllPinsForTestsWithError(assert.AnError)
 	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
-	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)
 	dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
 		ptpUpdate: &LinuxPTPConfUpdate{}, interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
 		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
@@ -184,7 +183,7 @@ func TestFailedHardwareUpdateBlocksPTPApply(t *testing.T) {
 func TestHardwareConfigResolvesDesiredProfileBeforeFirstApply(t *testing.T) {
 	hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
 	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
-	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)
 	resolver := network.NewInterfaceResolverWithInterfaces([]string{"lonp0"})
 	stale, _ := resolver.Resolve("lo")
 	require.Equal(t, "lonp0", stale)

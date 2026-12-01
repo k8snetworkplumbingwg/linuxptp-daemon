@@ -243,7 +243,7 @@ func TestDpllConfig_PPS(t *testing.T) {
 	assert.True(t, dpll.MockDpllReplies != nil)
 	eChannel := make(chan event.Event, 10)
 	// event has to be running before dpll is started
-	eventProcessor := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
+	eventProcessor := clockmgr.Init("node", eChannel, nil, nil, nil, nil, nil)
 	eventChannel := make(chan event.Event, 10)
 	d := dpll.NewDpll(clockid, 10, 2, 5, "ens01",
 		[]event.EventSource{event.GNSS}, dpll.MOCK, map[string]map[string]string{}, 0, 0, 0,
@@ -280,7 +280,7 @@ func TestDpllConfig_Partial(t *testing.T) {
 	assert.True(t, dpll.MockDpllReplies != nil)
 	eChannel := make(chan event.Event, 10)
 	// event has to be running before dpll is started
-	eventProcessor := clockmgr.Init("node", eChannel, nil, nil, nil, nil)
+	eventProcessor := clockmgr.Init("node", eChannel, nil, nil, nil, nil, nil)
 	eventChannel := make(chan event.Event, 10)
 	d := dpll.NewDpll(clockid, 10, 2, 5, "ens01",
 		[]event.EventSource{event.GNSS}, dpll.MOCK, map[string]map[string]string{}, 0, 0, dpll.FlagOnlyPhaseStatus,

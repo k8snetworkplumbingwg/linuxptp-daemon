@@ -263,7 +263,7 @@ func TestSourceQualificationDefaultConditions(t *testing.T) {
 func TestSourceQualificationDefaultConfiguration(t *testing.T) {
 	t.Parallel()
 	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("default-policy"), PtpSettings: map[string]string{"clockType": TBC}}
-	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)
 	clk, err := clock.NewTBC("ptp4l.0.config", cm.GetUtcOffset, &pmc.MockClient{}, "ptp4l.1.config")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(clk))
@@ -286,7 +286,7 @@ func TestSourceQualificationPropagatesPluginFailure(t *testing.T) {
 	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("plugin-failure"), PtpSettings: map[string]string{"clockType": TBC},
 		PtpClockThreshold: &ptpv1.PtpClockThreshold{PtpSourceQualifiedSamples: utils.ToPtr(int64(1))}}
 	p := &ptpProcess{nodeProfile: profile, tBCAttributes: tBCProcessAttributes{trIfaceNames: []string{"tr0"}},
-		dn: &Daemon{processManager: &ProcessManager{clockMgr: clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)}},
+		dn: &Daemon{processManager: &ProcessManager{clockMgr: clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil, nil)}},
 		pm: &plugin.PluginManager{Plugins: map[string]*plugin.Plugin{
 			"failing": {AfterRunPTPCommand: func(_ *interface{}, _ *ptpv1.PtpProfile, _ string) error {
 				return errors.New("pin command failed")
@@ -325,7 +325,8 @@ func TestSourceQualificationParsedPipeline(t *testing.T) {
 	profile := &ptpv1.PtpProfile{Name: utils.ToPtr("qualified"), PtpSettings: map[string]string{"clockType": TBC},
 		PtpClockThreshold: &ptpv1.PtpClockThreshold{MaxOffsetThreshold: 100, PtpSourceQualifiedThreshold: utils.ToPtr(int64(20)), PtpSourceDisqualifiedThreshold: utils.ToPtr(int64(40)), PtpSourceQualifiedSamples: utils.ToPtr(int64(2))}}
 	events := make(chan event.Event, 20)
-	cm := clockmgr.Init("node", events, nil, nil, nil, nil)
+	updates := make(chan event.Event, 1)
+	cm := clockmgr.Init("node", events, updates, nil, nil, nil, nil)
 	clk, err := clock.NewTBC("ptp4l.0.config", cm.GetUtcOffset, &pmc.MockClient{}, "ptp4.1.config")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(clk))
@@ -346,7 +347,7 @@ func TestSourceQualificationParsedPipeline(t *testing.T) {
 	policy, err := resolveSourceQualificationPolicy(profile)
 	require.NoError(t, err)
 	require.NoError(t, p.configureSourceQualification(policy))
-	startQualificationClock(t, cm, p)
+	startQualificationClock(t, cm, p, updates)
 	readiness := func() bool {
 		return qualificationSnapshot(t, p, cm).SourceQualified[p.configName]
 	}
@@ -372,14 +373,15 @@ func TestSourceQualificationParsedPipeline(t *testing.T) {
 // attachQualificationClock connects a test process without reading a profile.
 func attachQualificationClock(t *testing.T, p *ptpProcess, policy utils.QualificationConfig) *clockmgr.ClockManager {
 	t.Helper()
-	cm := clockmgr.Init("test", p.eventCh, nil, nil, nil, nil)
+	updates := make(chan event.Event, 1)
+	cm := clockmgr.Init("test", p.eventCh, updates, nil, nil, nil, nil)
 	clk, err := clock.NewTBC(p.configName, cm.GetUtcOffset, &pmc.MockClient{}, "ptp4.1.config")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(clk))
 	generation, err := cm.ConfigureSourceQualification(p.configName, p.tBCAttributes.trIfaceNames, policy)
 	require.NoError(t, err)
 	p.sourceQualification = &sourceQualificationRuntime{generation: generation}
-	startQualificationClock(t, cm, p)
+	startQualificationClock(t, cm, p, updates)
 	return cm
 }
 
@@ -405,14 +407,12 @@ func qualificationTestBarrier(events chan event.Event) chan struct{} {
 }
 
 // startQualificationClock routes feedback before signalling the test barrier.
-func startQualificationClock(t *testing.T, cm *clockmgr.ClockManager, p *ptpProcess) {
+func startQualificationClock(t *testing.T, cm *clockmgr.ClockManager, p *ptpProcess, updates <-chan event.Event) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	events := p.eventCh
 	barrier := qualificationTestBarrier(events)
-	updates := make(chan event.Event, 1)
-	cm.SetProcessUpdateChannel(updates)
 	pm := &ProcessManager{clockMgr: cm, process: []process.Process{p}}
 	if p.dn == nil {
 		p.dn = &Daemon{}
@@ -495,7 +495,7 @@ func TestSourceQualificationHardwareDoesNotBlockEventPipeline(t *testing.T) {
 	// must not delay the scanner or a subsequent disqualification.
 	in := make(chan event.Event, 20)
 	out := make(chan event.Event, 20)
-	cm := clockmgr.Init("test", out, nil, nil, nil, nil)
+	cm := clockmgr.Init("test", out, in, nil, nil, nil, nil)
 	clk, err := clock.NewTBC("ptp4l.0.config", cm.GetUtcOffset, &pmc.MockClient{}, "ptp4.1.config")
 	require.NoError(t, err)
 	require.NoError(t, cm.AddClock(clk))
@@ -519,7 +519,6 @@ func TestSourceQualificationHardwareDoesNotBlockEventPipeline(t *testing.T) {
 			}
 			return nil
 		})}
-	cm.SetProcessUpdateChannel(in)
 	pm := &ProcessManager{process: []process.Process{p}, eventsIn: in, eventsOut: out, clockMgr: cm, statsIn: cm.StatsUpdatesCh()}
 	p.dn = &Daemon{processManager: pm}
 	pmDone := make(chan struct{})

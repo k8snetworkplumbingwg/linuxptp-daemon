@@ -73,13 +73,6 @@ func (m *ClockManager) ConfigureSourceQualification(cfg string, ports []string, 
 	return generation, err
 }
 
-// SetProcessUpdateChannel connects clock decisions to the ProcessManager inbox.
-func (m *ClockManager) SetProcessUpdateChannel(updates chan<- event.Event) {
-	m.clockManagementMu.Lock()
-	defer m.clockManagementMu.Unlock()
-	m.processUpdates = updates
-}
-
 // SourceQualification snapshots the upstream state and generation. Startup
 // conditions consume the retained stats channel instead.
 func (m *ClockManager) SourceQualification(cfg string) (event.SourceQualification, bool) {
@@ -204,11 +197,12 @@ func (m *ClockManager) publishStats() {
 	}
 }
 
-// Init ... initialize event manager
-func Init(nodeName string, processChannel chan event.Event, offsetMetric *prometheus.GaugeVec, clockMetric *prometheus.GaugeVec, clockClassMetric *prometheus.GaugeVec, ipcCache *ipc.Cache) *ClockManager {
+// Init creates a clock manager. A nil processUpdates channel disables feedback.
+func Init(nodeName string, events chan event.Event, processUpdates chan<- event.Event, offsetMetric *prometheus.GaugeVec, clockMetric *prometheus.GaugeVec, clockClassMetric *prometheus.GaugeVec, ipcCache *ipc.Cache) *ClockManager {
 	m := &ClockManager{
 		nodeName:         nodeName,
-		events:           processChannel,
+		events:           events,
+		processUpdates:   processUpdates,
 		metricCache:      map[metricKey]metricEntry{},
 		registeredGauges: map[string]*prometheus.GaugeVec{},
 		clockMetric:      clockMetric,

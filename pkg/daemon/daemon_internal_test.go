@@ -443,7 +443,7 @@ func Test_applyProfile_DualNICBCHAClockType(t *testing.T) {
 	topology, err := NewProfileTopology(profiles)
 	require.NoError(t, err)
 
-	require.NoError(t, dn.assembleHAClock("ha", []string{"bc1", "bc2"}, &topology, profiles))
+	require.NoError(t, dn.assembleHAClock("ha", []string{"bc1", "bc2"}, &topology))
 	dn.populateHAInterfaces(&topology)
 
 	clockTypes := map[string]event.ClockType{}
@@ -873,6 +873,8 @@ func TestNewProfileTopology(t *testing.T) {
 		assert.True(t, topology.isHAProfile("ha"))
 		assert.True(t, topology.isHAMember("bc1"))
 		assert.True(t, topology.isHAMember("bc2"))
+		assert.Same(t, &profiles[0], topology.findProfile("bc1"), "lookup must see changes to the original profile entry")
+		assert.Nil(t, topology.findProfile("missing"))
 	})
 	t.Run("HA profile referencing a missing member fails", func(t *testing.T) {
 		profiles := []ptpv1.PtpProfile{

@@ -188,7 +188,7 @@ func Test_runSyncStatusUpdate_skipsWhileApplying(t *testing.T) {
 	t.Parallel()
 	profile := "grandmaster"
 	fake := &nodePtpDeviceFake{device: newTestNodePtpDevice(nil, nil)}
-	mgr := clockmgr.Init("test-node", make(chan event.Event, 1), nil, nil, nil, nil)
+	mgr := clockmgr.Init("test-node", make(chan event.Event, 1), nil, nil, nil, nil, nil)
 	mgr.SetApplying(true)
 	dn := &Daemon{
 		ctx:       t.Context(),
