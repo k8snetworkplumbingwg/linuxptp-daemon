@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -109,19 +110,21 @@ func (pm *ProcessManager) StartProcesses(ctx context.Context) error {
 		ctx = pm.apply.Context
 	}
 	immediate := process.Immediate{}
-	var startErr error
+	var startErrors []error
 	pm.forEachProcess(func(p process.Process) {
-		if st := p.State(); startErr != nil || (st != process.Created && st != process.Stopped) {
+		if st := p.State(); st != process.Created && st != process.Stopped {
 			return
 		}
 		cond := process.GetCondition(p, process.ActionStart, immediate)
 		if _, imm := cond.(process.Immediate); imm {
-			startErr = pm.startProcess(ctx, p)
+			if err := pm.startProcess(ctx, p); err != nil {
+				startErrors = append(startErrors, fmt.Errorf("start %s[%s]: %w", p.Name(), p.ConfigName(), err))
+			}
 			return
 		}
 		glog.Infof("ProcessManager: waiting to start %s until %s", p.Name(), cond)
 	})
-	return startErr
+	return errors.Join(startErrors...)
 }
 
 func (pm *ProcessManager) processEvents(ctx context.Context) {

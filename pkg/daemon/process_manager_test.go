@@ -2,9 +2,11 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/addons/generic"
@@ -39,6 +41,7 @@ type stubProcess struct {
 	iface     string
 	state     process.State
 	starts    int
+	startErr  error
 	stops     int
 	deps      []process.Process
 	conds     map[process.Action]process.Condition
@@ -56,6 +59,9 @@ func (s *stubProcess) Start(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.starts++
+	if s.startErr != nil {
+		return s.startErr
+	}
 	s.state = process.Running
 	return nil
 }
@@ -648,6 +654,26 @@ func TestStartProcesses_MissingConditionStartsImmediately(t *testing.T) {
 
 	assert.Equal(t, 1, dep.starts)
 	assert.Equal(t, 1, parent.starts)
+}
+
+func TestStartProcesses_ContinuesAfterStartFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		first := &stubProcess{name: event.Ptp4lProcessName, cfgName: ptp4lConfig, startErr: errors.New("first start failure")}
+		second := &stubProcess{name: event.Ptp4lProcessName, cfgName: testPtp4l1Config, startErr: errors.New("second start failure")}
+		healthy := &stubProcess{name: event.Phc2SysProcessName}
+		delayed := &stubProcess{name: event.Ts2PhcProcessName, conds: map[process.Action]process.Condition{process.ActionStart: process.Never{}}}
+		pm := &ProcessManager{process: []process.Process{first, second, healthy, delayed}}
+
+		err := pm.StartProcesses(ctx)
+		require.ErrorContains(t, err, "second start failure")
+		assert.ErrorContains(t, err, "first start failure")
+		assert.ErrorContains(t, err, "ptp4l["+first.ConfigName()+"]")
+		assert.ErrorContains(t, err, "ptp4l["+second.ConfigName()+"]")
+		assert.Equal(t, 1, healthy.Starts())
+		assert.Zero(t, delayed.Starts())
+	})
 }
 
 func TestStartProcesses_AlreadyRunningNotRestarted(t *testing.T) {
