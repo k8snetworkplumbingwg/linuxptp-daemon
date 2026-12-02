@@ -29,6 +29,13 @@ Hardware status remains authoritative. GM reports classes 7/140/248; BC reports
 135/165/248, including timeout-only out-of-spec with a slow model. Hardware status
 selection and `FlagNoPhaseOffset`/phase-only legacy fallback remain separate.
 
+Modeled entry evaluates the model at zero elapsed time before publishing quality;
+zero is reported only when the model actually returns zero. Estimation runs outside
+the DPLL mutex, and a result is discarded if its holdover or profile owner changed.
+Terminal estimates or model errors fail closed without leaving an active holdover
+episode. Recovery followed by renewed hardware loss obtains a fresh holdover
+identity for both modeled and no-phase workers; stale workers cannot undo it.
+
 Raw netlink phase offsets are stored separately from modeled/reporting values.
 The current scalar path provides no supported usable-current-measurement
 contract during HOLDOVER or pre-LOCKED reacquisition. Such samples therefore

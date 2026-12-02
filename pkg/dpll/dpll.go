@@ -100,6 +100,7 @@ type DpllConfig struct {
 	state                  event.PTPState
 	processState           process.State
 	holdoverEstimate       int64
+	holdoverPending        bool
 	rawPhaseOffset         int64
 	closing                bool
 	sourceLost             bool
@@ -845,6 +846,7 @@ func (d *DpllConfig) stateDecision() {
 			d.holdoverStop = stop
 			d.state = event.PTP_HOLDOVER
 			d.holdoverEstimate = 0
+			d.holdoverPending = d.modeledHoldover()
 			glog.Infof("starting holdover (%s)", d.iface)
 			d.workers.Go(func() { d.holdover(stop) })
 		}
@@ -874,6 +876,9 @@ func (d *DpllConfig) stateDecision() {
 
 // sendDpllEvent snapshots DPLL state with the DPLL mutex held.
 func (d *DpllConfig) sendDpllEvent() {
+	if d.modeledHoldover() && d.state == event.PTP_HOLDOVER && d.holdoverPending {
+		return
+	}
 	if d.processConfig.EventChannel == nil {
 		glog.Info("Skip event - dpll is not yet initialized")
 		return
@@ -965,6 +970,7 @@ func (d *DpllConfig) getWorseState(pstate, fstate int64) int64 {
 }
 
 func (d *DpllConfig) stopHoldover() {
+	d.holdoverPending = false
 	if d.holdoverStop != nil {
 		close(d.holdoverStop)
 		d.holdoverStop = nil
@@ -981,6 +987,9 @@ func (d *DpllConfig) expireHoldover() {
 
 func (d *DpllConfig) holdover(stop <-chan struct{}) {
 	start := time.Now()
+	if d.modeledHoldover() && d.advanceHoldover(stop, 0) {
+		return
+	}
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	timeout := time.NewTimer(time.Duration(d.LocalHoldoverTimeout) * time.Second)
@@ -1048,6 +1057,7 @@ func (d *DpllConfig) advanceHoldoverSample(stop <-chan struct{}, elapsed time.Du
 		return true
 	}
 	d.phaseOffset = offset
+	d.holdoverPending = false
 	glog.Infof("(%s) time since holdover start %f, offset %d nanosecond", d.iface, elapsed.Seconds(), d.phaseOffset)
 	if d.modeledHoldover() {
 		magnitude := uint64(offset)

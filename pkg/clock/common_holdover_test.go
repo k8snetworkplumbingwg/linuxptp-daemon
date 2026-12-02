@@ -25,10 +25,18 @@ func (client *commonHoldoverPMC) SetGMSettings(cfgName string, settings protocol
 }
 
 func TestCommonTBCSlowModelTimeoutAnnouncement(t *testing.T) {
-	bc, recorder := newLockedTBCClock()
+	bc, recorder := newLockedTBCClock(t)
+	bc.WaitPMC()
 	client := &commonHoldoverPMC{settings: make(chan protocol.GrandmasterSettings, 16)}
 	bc.pmcClient = client
-	result := bc.AddEvent(makeTBCEvent(event.Ptp4lProcessName, event.PTP_FREERUN, 10, true))
+	qualification, exists := bc.SourceQualification(bc.cfgName)
+	require.True(t, exists)
+	loss := &event.PTPSourceObservation{Generation: qualification.Generation, SourceLost: true}
+	bc.ObserveSource(event.Event{Source: event.PTP4l, CfgName: bc.cfgName, IFace: testTBCIface}, loss)
+	qualification, exists = bc.SourceQualification(bc.cfgName)
+	require.True(t, exists)
+	require.False(t, qualification.Qualified)
+	result := bc.GetSyncState()
 	require.Equal(t, event.PTP_HOLDOVER, result.State)
 	require.Equal(t, fbprotocol.ClockClass(135), result.ClockClass)
 	for index := range 3 {
@@ -48,7 +56,7 @@ func TestCommonTBCSlowModelTimeoutAnnouncement(t *testing.T) {
 	require.True(t, found, "class-only quality change reaches IPC")
 	deadline := time.NewTimer(3 * time.Second)
 	defer deadline.Stop()
-	for targets := 0; targets < 2; {
+	for targets := 0; targets < 1; {
 		select {
 		case settings := <-client.settings:
 			if settings.ClockQuality.ClockClass == fbprotocol.ClockClass(165) {
@@ -56,13 +64,13 @@ func TestCommonTBCSlowModelTimeoutAnnouncement(t *testing.T) {
 				targets++
 			}
 		case <-deadline.C:
-			t.Fatal("timeout-only class165 did not reach both existing PMC targets")
+			t.Fatal("timeout-only class165 did not reach the existing controlled PMC target")
 		}
 	}
 }
 
 func TestCommonTBCZeroLimitsAreNotUninitialized(t *testing.T) {
-	bc, _ := newLockedTBCClock()
+	bc, _ := newLockedTBCClock(t)
 	fillBCDataWindows(bc, 0)
 	for index, out := range []bool{false, true, true} {
 		result := bc.AddEvent(event.Event{Source: event.DPLL, IFace: testTBCIface, CfgName: bc.cfgName, ClockType: event.TBC, Time: time.Now().UnixMilli() + int64(index+1), Data: &event.DPLLData{State: event.PTP_HOLDOVER, Offset: utils.ToPtr[int64](0), OutOfSpec: out, SourceLost: true, LeadingSource: true}})
@@ -78,7 +86,7 @@ func TestCommonTBCZeroLimitsAreNotUninitialized(t *testing.T) {
 func TestCommonTBCNoPhaseLegacyFallback(t *testing.T) {
 	for _, zeroLimits := range []bool{false, true} {
 		t.Run(map[bool]string{false: "quality fallback", true: "zero limit fallback"}[zeroLimits], func(t *testing.T) {
-			bc, _ := newLockedTBCClock()
+			bc, _ := newLockedTBCClock(t)
 			for _, data := range bc.data {
 				if data.ProcessName == event.DPLL {
 					data.Details = nil

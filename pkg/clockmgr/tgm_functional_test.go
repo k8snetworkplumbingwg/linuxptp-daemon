@@ -7,6 +7,7 @@ import (
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/clock"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
+	parserconstants "github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/parser/constants"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/pmc"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus"
@@ -38,6 +39,10 @@ func TestCommonTBCTimeoutClassMetric(t *testing.T) {
 	require.NoError(t, err)
 	bc.SetConfiguredLeadingInterface("leading")
 	require.NoError(t, manager.AddClock(bc))
+	generation, err := manager.ConfigureSourceQualification(bc.ConfigName(), []string{"leading"}, utils.QualificationConfig{QualifiedThreshold: 40, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1}, nil)
+	require.NoError(t, err)
+	manager.ProcessEvent(event.Event{Source: event.PTP4l, CfgName: bc.ConfigName(), IFace: "leading", ClockType: event.TBC, Data: &event.PTPSourceObservation{Generation: generation, PortRole: utils.ToPtr(parserconstants.PortRoleSlave)}})
+	manager.ProcessEvent(event.Event{Source: event.PTP4l, CfgName: bc.ConfigName(), IFace: "leading", ClockType: event.TBC, Data: &event.PTPSourceObservation{Generation: generation, ServoState: "s2", Offset: 5}})
 	base := time.Now().UnixMilli()
 	for index := range event.WindowSize + 2 {
 		manager.ProcessEvent(event.Event{Source: event.DPLL, CfgName: bc.ConfigName(), IFace: "leading", ClockType: event.TBC, Time: base + int64(index), Data: &event.DPLLData{State: event.PTP_LOCKED, Offset: utils.ToPtr[int64](5), LeadingSource: true, InSyncConditionThreshold: 100, InSyncConditionTimes: 1, ToFreeRunThreshold: 100, MaxInSpecOffset: 40}})
