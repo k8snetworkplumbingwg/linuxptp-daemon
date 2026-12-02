@@ -174,6 +174,56 @@ func TestDaemonShutdownWaitsForRetirement(t *testing.T) {
 	})
 }
 
+type blockingStopProcess struct {
+	stubProcess
+	entered chan struct{}
+	release chan struct{}
+}
+
+// Stop simulates a process whose shutdown is stuck.
+func (p *blockingStopProcess) Stop() error {
+	close(p.entered)
+	<-p.release
+	return p.stubProcess.Stop()
+}
+
+// TestRetirementStopsAllProcessesBeforeWaiting covers blocked dependents and the reload barrier.
+func TestRetirementStopsAllProcessesBeforeWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		apply := &event.Apply{Generation: 1, Context: ctx}
+		slow := &blockingStopProcess{stubProcess: stubProcess{name: "slow"}, entered: make(chan struct{}), release: make(chan struct{})}
+		release := sync.OnceFunc(func() { close(slow.release) })
+		defer release()
+		dependent := &stubProcess{name: "dependent"}
+		parent := &stubProcess{name: "parent", deps: []process.Process{dependent, slow}}
+		other := &stubProcess{name: "other"}
+		pm := &ProcessManager{process: []process.Process{parent, other},
+			clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil, nil)}
+		pm.installApply(apply)
+		dn := &Daemon{apply: apply, cancelApply: cancel, processManager: pm, readyTracker: &ReadyTracker{}}
+
+		dn.applyMu.Lock()
+		defer dn.applyMu.Unlock()
+		require.ErrorContains(t, dn.retireProfile(), "timed out retiring")
+		synctest.Wait()
+		select {
+		case <-slow.entered:
+		default:
+			t.Fatal("the slow stop was not called")
+		}
+		require.Equal(t, 1, dependent.Stops(), "another dependent must not wait for the stuck stop")
+		require.Equal(t, 1, parent.Stops(), "the parent must also be stopped")
+		require.Equal(t, 1, other.Stops(), "other processes must also be stopped")
+		require.Len(t, pm.process, 2, "a timeout must not release the old graph")
+		release()
+		require.NoError(t, dn.retireProfile())
+		require.Equal(t, 1, slow.Stops())
+		require.Empty(t, pm.process)
+	})
+}
+
 // TestStartFailureRetriesOnlyOnTicker also checks that recovery leaves healthy processes running.
 func TestStartFailureRetriesOnlyOnTicker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

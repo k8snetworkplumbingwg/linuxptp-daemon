@@ -32,6 +32,9 @@ import (
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 )
 
+// T-BC processes may reset the same hardware pins during parallel shutdown.
+var tbcPinResetMu sync.Mutex
+
 // ExecProcess base Process for
 type ExecProcess struct {
 	name       string
@@ -459,7 +462,9 @@ func (p *ptpProcess) run(done chan struct{}) {
 		p.finishSourceRun()
 	}
 	if p.profileClockType() == TBC && p.name == event.Ptp4lProcessName {
+		tbcPinResetMu.Lock()
 		p.pm.AfterRunPTPCommand(p.nodeProfile, "reset-to-default")
+		tbcPinResetMu.Unlock()
 	}
 
 	// Wait for the scanner to complete
@@ -559,6 +564,16 @@ func (p *ptpProcess) Stop() error {
 		glog.Infof("not Sending TERM to (%s) which is nil", p.name)
 	}
 	return nil
+}
+
+// Wait joins the last run and its cleanup after start admission has closed.
+func (p *ptpProcess) Wait() {
+	p.execMutex.RLock()
+	done := p.runDone
+	p.execMutex.RUnlock()
+	if done != nil {
+		<-done
+	}
 }
 
 // func (p *ptpProcess) MonitorEvent(offset float64, clockState string) {

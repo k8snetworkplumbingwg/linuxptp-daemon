@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/event"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/plugin"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/process"
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
 	"github.com/stretchr/testify/assert"
@@ -192,6 +194,72 @@ func TestPtpProcessRetirementJoinsBlockedFooter(t *testing.T) {
 		}
 		cancel()
 		<-p.runDone
+	})
+}
+
+// TestStopAndWaitJoinsChronyd covers a stop already in progress on the embedded ptpProcess.
+func TestStopAndWaitJoinsChronyd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exited := make(chan struct{})
+		p := &chronydProcess{ptpProcess: &ptpProcess{ExecProcess: ExecProcess{
+			name: event.ChronydProcessName, state: process.Stopping, runDone: exited,
+		}}}
+		done := make(chan struct{})
+		go func() { stopAndWait(p); close(done) }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("chronyd's run has not finished")
+		default:
+		}
+		close(exited)
+		<-done
+	})
+}
+
+// TestParallelPtpStopsSerializePinReset protects shared hardware hooks during retirement.
+func TestParallelPtpStopsSerializePinReset(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		apply := &event.Apply{Generation: 1, Context: ctx}
+		calls, release := make(chan bool, 2), make(chan struct{})
+		finish := sync.OnceFunc(func() { close(release) })
+		defer finish()
+		plugins := &plugin.PluginManager{Plugins: map[string]*plugin.Plugin{
+			"pins": {AfterRunPTPCommand: func(_ *interface{}, _ *ptpv1.PtpProfile, _ string) error {
+				acquired := tbcPinResetMu.TryLock()
+				if acquired {
+					tbcPinResetMu.Unlock()
+				}
+				calls <- !acquired
+				<-release
+				return nil
+			}},
+		}}
+		events := make(chan event.Event, 4)
+		makeProcess := func(cfg string) (*ptpProcess, *stopSignalCmd) {
+			cmd := &stopSignalCmd{MockCmd: NewMockCmd(), signals: make(chan os.Signal, 2)}
+			p := newTestPtpProcess(cmd, events)
+			p.configName, p.apply, p.pm = cfg, apply, plugins
+			p.nodeProfile = &ptpv1.PtpProfile{PtpSettings: map[string]string{"clockType": TBC}}
+			require.NoError(t, p.Start(ctx))
+			return p, cmd
+		}
+		first, cmd1 := makeProcess("ptp4l.0.config")
+		second, cmd2 := makeProcess("ptp4l.1.config")
+		waitProcessStatus(t, events, PtpProcessUp)
+		waitProcessStatus(t, events, PtpProcessUp)
+		cancel()
+		pm := &ProcessManager{process: []process.Process{first, second}}
+		done := make(chan struct{})
+		go func() { pm.stopAllProcesses(); close(done) }()
+		require.Equal(t, syscall.SIGTERM, <-cmd1.signals)
+		require.Equal(t, syscall.SIGTERM, <-cmd2.signals, "both children must receive stop before either reset finishes")
+		require.True(t, <-calls, "the shared pin reset must hold the lock")
+		finish()
+		<-done
+		require.True(t, <-calls, "the second reset must also hold the lock")
 	})
 }
 

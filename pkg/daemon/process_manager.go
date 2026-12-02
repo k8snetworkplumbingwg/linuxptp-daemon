@@ -572,18 +572,19 @@ func sendProcessStatusEvent(apply *event.Apply, ch chan<- event.Event, source ev
 	apply.Send(ch, event.ProcessStatusEvent(source, cfgName, clockType, iface, status))
 }
 
+// stopAllProcesses stops the graph concurrently and cleans up after all stops finish.
 func (pm *ProcessManager) stopAllProcesses() {
-	for _, p := range pm.process {
-		glog.Infof("stopping process.... %s", p.Name())
-		depProcesses := p.DependentProcesses()
-		for i := len(depProcesses) - 1; i >= 0; i-- {
-			d := depProcesses[i]
-			glog.Infof("Stopping %s", d.Name())
-			stopAndWait(d)
-		}
+	var stops sync.WaitGroup
+	pm.forEachProcess(func(p process.Process) {
+		stops.Go(func() {
+			glog.Infof("Stopping %s", p.Name())
+			stopAndWait(p)
+			glog.Infof("Stopped %s", p.Name())
+		})
+	})
+	stops.Wait()
 
-		glog.Infof("Stopping %s", p.Name())
-		stopAndWait(p)
+	for _, p := range pm.process {
 		if p, ok := p.(*ptpProcess); ok {
 			p.depProcess = nil
 			p.hasCollectedMetrics = false
@@ -595,8 +596,6 @@ func (pm *ProcessManager) stopAllProcesses() {
 				deleteSyncEMetrics(p.name, p.configName, p.syncERelations)
 			}
 		}
-
-		glog.Infof("Stopped %s", p.Name())
 	}
 }
 
@@ -606,10 +605,6 @@ func stopAndWait(p process.Process) {
 		glog.Errorf("stopping %s[%s]: %v", p.Name(), p.ConfigName(), err)
 	}
 	switch p := p.(type) {
-	case *ptpProcess:
-		if p.runDone != nil {
-			<-p.runDone
-		}
 	case *GPSD:
 		p.wg.Wait()
 	case *GpsPipe:
