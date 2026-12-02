@@ -181,9 +181,9 @@ func TestPtpProcessRetirementJoinsBlockedFooter(t *testing.T) {
 		defer cancel()
 		events := make(chan event.Event, 1)
 		p := newTestPtpProcess(NewMockCmd(), events)
-		p.apply = &event.Apply{Generation: 5, Context: ctx}
+		p.profileGeneration = &event.ProfileGeneration{GenerationID: 5, Context: ctx}
 		require.NoError(t, p.Start(ctx))
-		require.Equal(t, p.apply.ID(), (<-events).ApplyGeneration)
+		require.Equal(t, p.profileGeneration.ID(), (<-events).ProfileGenerationID)
 		events <- event.Event{} // full when the footer tries to send its down event
 		require.NoError(t, p.Stop())
 		synctest.Wait()
@@ -222,7 +222,7 @@ func TestParallelPtpStopsSerializePinReset(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		apply := &event.Apply{Generation: 1, Context: ctx}
+		generation := &event.ProfileGeneration{GenerationID: 1, Context: ctx}
 		calls, release := make(chan bool, 2), make(chan struct{})
 		finish := sync.OnceFunc(func() { close(release) })
 		defer finish()
@@ -241,7 +241,7 @@ func TestParallelPtpStopsSerializePinReset(t *testing.T) {
 		makeProcess := func(cfg string) (*ptpProcess, *stopSignalCmd) {
 			cmd := &stopSignalCmd{MockCmd: NewMockCmd(), signals: make(chan os.Signal, 2)}
 			p := newTestPtpProcess(cmd, events)
-			p.configName, p.apply, p.pm = cfg, apply, plugins
+			p.configName, p.profileGeneration, p.pm = cfg, generation, plugins
 			p.nodeProfile = &ptpv1.PtpProfile{PtpSettings: map[string]string{"clockType": TBC}}
 			require.NoError(t, p.Start(ctx))
 			return p, cmd

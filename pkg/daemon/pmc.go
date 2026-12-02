@@ -56,13 +56,13 @@ type PMCProcess struct {
 	// waitInterval bounds how long expectWorker blocks on Expect before it re-polls the parent data set. This
 	// guarantees the clock class metric recovers within one interval even if a NOTIFY_PARENT_DATA_SET push is never
 	// delivered (observed on netdevsim after a link outage recovers).
-	waitInterval time.Duration
-	stopCh       chan struct{}
-	clockType    event.ClockType
-	messageTag   string
-	eventCh      chan<- event.Event
-	apply        *event.Apply
-	profile      *ptpv1.PtpProfile
+	waitInterval      time.Duration
+	stopCh            chan struct{}
+	clockType         event.ClockType
+	messageTag        string
+	eventCh           chan<- event.Event
+	profileGeneration *event.ProfileGeneration
+	profile           *ptpv1.PtpProfile
 
 	getMonitorFn func(string) (*expect.GExpect, <-chan error, error)
 	processState process.State
@@ -197,18 +197,18 @@ func (pmc *PMCProcess) run() {
 				pmc.setProcessState(process.Dead)
 			}
 			pmc.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(pmc.apply, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown)
+			sendProcessStatusEvent(pmc.profileGeneration, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessDown)
 		}()
 		// Startup and Stop share the monitor state.
 		pmc.lock.Lock()
-		if pmc.processState == process.Stopping || !pmc.apply.Active() {
+		if pmc.processState == process.Stopping || !pmc.profileGeneration.Active() {
 			pmc.lock.Unlock()
 			return
 		}
 		pmc.processState = process.Running
 		pmc.lock.Unlock()
 		pmc.ProcessStatus(PtpProcessUp)
-		sendProcessStatusEvent(pmc.apply, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
+		sendProcessStatusEvent(pmc.profileGeneration, pmc.eventCh, event.PMC, pmc.configFileName, pmc.clockType, "", PtpProcessUp)
 		_ = pmc.Monitor()
 	}()
 }
@@ -343,7 +343,7 @@ func (pmc *PMCProcess) handleParentDS(parentDS protocol.ParentDataSet) {
 	pmc.parentDS = &parentDS
 
 	select {
-	case pmc.eventCh <- pmc.apply.Stamp(event.Event{
+	case pmc.eventCh <- pmc.profileGeneration.Stamp(event.Event{
 		Source:    event.PMC,
 		CfgName:   pmc.configFileName,
 		ClockType: pmc.clockType,

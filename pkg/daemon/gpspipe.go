@@ -39,11 +39,12 @@ type GpsPipe struct {
 	stopped    bool
 	messageTag string
 	eventCh    chan event.Event
-	apply      *event.Apply
-	state      process.State
-	profile    *ptpv1.PtpProfile
-	conditions map[process.Action]process.Condition
-	wg         sync.WaitGroup
+
+	profileGeneration *event.ProfileGeneration
+	state             process.State
+	profile           *ptpv1.PtpProfile
+	conditions        map[process.Action]process.Condition
+	wg                sync.WaitGroup
 }
 
 // NewGpsPipeProcess creates a new GpsPipe process instance.
@@ -199,7 +200,7 @@ func (gp *GpsPipe) run() {
 				glog.Infof("Process %s exited unexpectedly", gp.name)
 			}
 			gp.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(gp.apply, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessDown)
+			sendProcessStatusEvent(gp.profileGeneration, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessDown)
 		}()
 
 		gp.execMutex.RLock()
@@ -228,7 +229,7 @@ func (gp *GpsPipe) run() {
 
 		// Startup and Stop compete to own the gpspipe child.
 		gp.execMutex.Lock()
-		if gp.state == process.Stopping || !gp.apply.Active() {
+		if gp.state == process.Stopping || !gp.profileGeneration.Active() {
 			gp.execMutex.Unlock()
 			return
 		}
@@ -241,7 +242,7 @@ func (gp *GpsPipe) run() {
 		gp.state = process.Running
 		gp.execMutex.Unlock()
 		gp.ProcessStatus(PtpProcessUp)
-		sendProcessStatusEvent(gp.apply, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp)
+		sendProcessStatusEvent(gp.profileGeneration, gp.eventCh, event.GPSPIPE, cfgNameFromMessageTag(gp.messageTag), gp.ClockType(), "", PtpProcessUp)
 
 		err = cmd.Wait()
 		if err != nil {

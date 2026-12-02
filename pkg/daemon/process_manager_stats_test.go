@@ -31,31 +31,31 @@ func (pm *ProcessManager) runQueuedStarts(ctx context.Context) {
 	}
 }
 
-func TestApplyGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
+func TestProfileGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		oldCtx, retire := context.WithCancel(ctx)
 		defer retire()
-		old := &event.Apply{Generation: 1, Context: oldCtx}
-		current := &event.Apply{Generation: 2, Context: ctx}
+		old := &event.ProfileGeneration{GenerationID: 1, Context: oldCtx}
+		current := &event.ProfileGeneration{GenerationID: 2, Context: ctx}
 		queue := make(chan event.Event, 4)
 		cm := clockmgr.Init("test", queue, nil, nil, nil, nil, nil)
 		stats := make(chan process.EventStats, 1)
 		pm := &ProcessManager{eventsIn: make(chan event.Event, 4), eventsOut: queue, statsIn: stats}
-		pm.installApply(old)
+		pm.installProfileGeneration(old)
 		go pm.processEvents(ctx)
 		pm.eventsIn <- old.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, Reset: true})
 		delayedReset := <-queue // was admitted by ProcessManager before retirement
 		retire()
-		pm.retireApply()
+		pm.retireProfileGeneration()
 
 		waiter := &stubProcess{name: "waiter", conds: map[process.Action]process.Condition{
 			process.ActionStart: process.OnSourceQualified{ConfigName: ptp4lConfig},
 		}}
 		dead := &stubProcess{name: event.Ts2PhcProcessName, state: process.Dead, cfgName: "ts2phc.0.config"}
 		pm.process = []process.Process{waiter, dead}
-		cm.SetApply(current)
+		cm.SetProfileGeneration(current)
 		cm.SetApplying(true)
 		clk, err := clock.NewTBC(ptp4lConfig, func() int { return 37 }, &pmc.MockClient{}, "")
 		require.NoError(t, err)
@@ -63,8 +63,8 @@ func TestApplyGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
 		qlf, err := cm.ConfigureSourceQualification(ptp4lConfig, []string{"tr0"}, utils.QualificationConfig{
 			QualifiedThreshold: 100, DisqualifiedThreshold: 100, QualifiedSamples: 1, DisqualifiedSamples: 1})
 		require.NoError(t, err)
-		pm.installApply(current)
-		stats <- process.EventStats{ApplyGeneration: old.ID(), SourceQualified: map[string]bool{ptp4lConfig: true}}
+		pm.installProfileGeneration(current)
+		stats <- process.EventStats{ProfileGenerationID: old.ID(), SourceQualified: map[string]bool{ptp4lConfig: true}}
 		pm.eventsIn <- old.Stamp(event.ProcessStatusEvent(event.TS2PHC, dead.ConfigName(), event.TBC, "", PtpProcessDown))
 		synctest.Wait()
 		require.Zero(t, waiter.Starts())
@@ -91,14 +91,14 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		apply := &event.Apply{Generation: 1, Context: ctx}
+		generation := &event.ProfileGeneration{GenerationID: 1, Context: ctx}
 		updates := make(chan event.Event, 1)
 		cm := clockmgr.Init("test", make(chan event.Event, 4), updates, nil, nil, nil, nil)
 		pm := &ProcessManager{clockMgr: cm}
-		dn := &Daemon{apply: apply, cancelApply: cancel, ctx: context.Background(), nextApply: 1, processManager: pm,
+		dn := &Daemon{profileGeneration: generation, cancelProfileGeneration: cancel, ctx: context.Background(), nextGenerationID: 1, processManager: pm,
 			readyTracker: &ReadyTracker{}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
-		cm.SetApply(apply)
-		pm.installApply(apply)
+		cm.SetProfileGeneration(generation)
+		pm.installProfileGeneration(generation)
 		clk, err := clock.NewTBC(ptp4lConfig, func() int { return 37 }, &pmc.MockClient{}, "")
 		require.NoError(t, err)
 		require.NoError(t, cm.AddClock(clk))
@@ -109,7 +109,7 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 		releaseAction := sync.OnceFunc(func() { close(release) })
 		defer releaseAction()
 		calls := make(chan bool, 3)
-		p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: ptp4lConfig, apply: apply},
+		p := &ptpProcess{ExecProcess: ExecProcess{name: event.Ptp4lProcessName, configName: ptp4lConfig, profileGeneration: generation},
 			dn: dn, sourceQualification: &sourceQualificationRuntime{generation: qlf, ctx: ctx},
 			pm: sourceInputPlugin(func(qualified bool) error {
 				calls <- qualified
@@ -125,7 +125,7 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 		pm.process = []process.Process{p}
 		send := func(observation *event.PTPSourceObservation) {
 			observation.Generation = qlf
-			cm.ProcessEvent(apply.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, IFace: "tr0", Data: observation}))
+			cm.ProcessEvent(generation.Stamp(event.Event{Source: event.PTP4l, CfgName: ptp4lConfig, IFace: "tr0", Data: observation}))
 			select {
 			case update := <-updates:
 				pm.dispatchEvent(ctx, update)
@@ -192,7 +192,7 @@ func TestRetirementStopsAllProcessesBeforeWaiting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		apply := &event.Apply{Generation: 1, Context: ctx}
+		generation := &event.ProfileGeneration{GenerationID: 1, Context: ctx}
 		slow := &blockingStopProcess{stubProcess: stubProcess{name: "slow"}, entered: make(chan struct{}), release: make(chan struct{})}
 		release := sync.OnceFunc(func() { close(slow.release) })
 		defer release()
@@ -201,8 +201,8 @@ func TestRetirementStopsAllProcessesBeforeWaiting(t *testing.T) {
 		other := &stubProcess{name: "other"}
 		pm := &ProcessManager{process: []process.Process{parent, other},
 			clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil, nil)}
-		pm.installApply(apply)
-		dn := &Daemon{apply: apply, cancelApply: cancel, processManager: pm, readyTracker: &ReadyTracker{}}
+		pm.installProfileGeneration(generation)
+		dn := &Daemon{profileGeneration: generation, cancelProfileGeneration: cancel, processManager: pm, readyTracker: &ReadyTracker{}}
 
 		dn.applyMu.Lock()
 		defer dn.applyMu.Unlock()
@@ -264,9 +264,9 @@ func TestRetirementJoinsStartupAndDiscardsRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		applyCtx, cancelApply := context.WithCancel(ctx)
-		defer cancelApply()
-		apply := &event.Apply{Generation: 1, Context: applyCtx}
+		generationCtx, cancelGeneration := context.WithCancel(ctx)
+		defer cancelGeneration()
+		generation := &event.ProfileGeneration{GenerationID: 1, Context: generationCtx}
 		failed := &stubProcess{name: event.Ptp4lProcessName, startErr: assert.AnError}
 		active := &blockedSyncProcess{stubProcess: stubProcess{name: event.DpllProcessName},
 			entered: make(chan struct{}), release: make(chan struct{})}
@@ -274,8 +274,8 @@ func TestRetirementJoinsStartupAndDiscardsRetries(t *testing.T) {
 		defer finish()
 		pm := &ProcessManager{process: []process.Process{failed, active},
 			clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil, nil)}
-		pm.installApply(apply)
-		dn := &Daemon{apply: apply, cancelApply: cancelApply, processManager: pm, readyTracker: &ReadyTracker{}}
+		pm.installProfileGeneration(generation)
+		dn := &Daemon{profileGeneration: generation, cancelProfileGeneration: cancelGeneration, processManager: pm, readyTracker: &ReadyTracker{}}
 		started := make(chan error, 1)
 		go func() { started <- pm.StartProcesses(ctx) }()
 		<-active.entered
@@ -303,7 +303,7 @@ func TestFailedHardwareUpdateBlocksPTPApply(t *testing.T) {
 		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
 	require.ErrorContains(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{{}}), "failed to get DPLL pins")
 	require.ErrorContains(t, dn.applyNodePTPProfiles(), "HardwareConfig update")
-	require.Equal(t, uint64(1), dn.nextApply)
+	require.Equal(t, uint64(1), dn.nextGenerationID)
 	require.NoError(t, dn.UpdateHardwareConfig(nil))
 	require.False(t, dn.hwUpdateFailed)
 }

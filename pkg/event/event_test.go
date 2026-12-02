@@ -1348,13 +1348,36 @@ func TestSyncEIPCIntegration(t *testing.T) {
 	assert.True(t, foundSyncEFreerun, "expected synce_state EEC_FREERUN on socket")
 }
 
+// TestProfileGeneration preserves standalone and retired producer behavior.
+func TestProfileGeneration(t *testing.T) {
+	var standalone *event.ProfileGeneration
+	require.Zero(t, standalone.ID())
+	require.True(t, standalone.Accepts(0))
+	require.False(t, standalone.Accepts(1))
+	require.Zero(t, standalone.Stamp(event.Event{}).ProfileGenerationID)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	generation := &event.ProfileGeneration{GenerationID: 2, Context: ctx}
+	require.Equal(t, uint64(2), generation.ID())
+	require.True(t, generation.Accepts(2))
+	require.False(t, generation.Accepts(1))
+	events := make(chan event.Event, 1)
+	generation.Send(events, event.Event{})
+	require.Equal(t, uint64(2), (<-events).ProfileGenerationID)
+	cancel()
+	require.False(t, generation.Accepts(2))
+	generation.Send(events, event.Event{})
+	require.Empty(t, events)
+}
+
 func TestApplyingAcceptsCurrentDPLLEvidence(t *testing.T) {
 	const cfg = "ptp4l.0.config"
 
 	eChannel := make(chan event.Event, 10)
 	em := clockmgr.Init("node", eChannel, nil, nil, nil, nil, nil)
-	apply := &event.Apply{Generation: 2, Context: context.Background()}
-	em.SetApply(apply)
+	generation := &event.ProfileGeneration{GenerationID: 2, Context: context.Background()}
+	em.SetProfileGeneration(generation)
 
 	pmcMock := &pmc.MockClient{}
 	tbcClk, err := clock.NewTBC(testBCCfgPTP4l, leap.GetUtcOffset, pmcMock, "ptp4.1.config")
@@ -1375,8 +1398,8 @@ func TestApplyingAcceptsCurrentDPLLEvidence(t *testing.T) {
 			LeadingSource: true,
 		},
 	}
-	em.ProcessEvent(apply.Stamp(dpll))
+	em.ProcessEvent(generation.Stamp(dpll))
 	require.NotEmpty(t, clk.GetData(event.DPLL).Details)
-	em.ProcessEvent(event.Event{ApplyGeneration: 1, Source: event.TS2PHC, CfgName: "ts2phc.0.config", Reset: true})
+	em.ProcessEvent(event.Event{ProfileGenerationID: 1, Source: event.TS2PHC, CfgName: "ts2phc.0.config", Reset: true})
 	require.NotEmpty(t, clk.GetData(event.DPLL).Details, "a stale reset cannot erase new DPLL evidence")
 }

@@ -46,8 +46,8 @@ type ClockManager struct {
 	clocks            map[string]clock.Clock // cfgName → Clock
 	osClock           clock.OsClock
 	ipcCache          *ipc.Cache
-	apply             *event.Apply // guarded by clockManagementMu
-	applyingProfiles  atomic.Bool  // status publication only
+	profileGeneration *event.ProfileGeneration // guarded by clockManagementMu
+	applyingProfiles  atomic.Bool              // status publication only
 	// syncStatusCh is signalled (non-blocking) whenever a clock state transitions.
 	syncStatusCh chan struct{}
 	// statsUpdates holds the latest complete snapshot for ProcessManager. All
@@ -86,10 +86,10 @@ func (m *ClockManager) SourceQualification(cfg string) (event.SourceQualificatio
 }
 
 // EndSourceRun invalidates the old source before the process can restart.
-func (m *ClockManager) EndSourceRun(cfg string, generation uint64, apply *event.Apply) bool {
+func (m *ClockManager) EndSourceRun(cfg string, generation uint64, profileGeneration *event.ProfileGeneration) bool {
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
-	if !m.apply.Accepts(apply.ID()) {
+	if !m.profileGeneration.Accepts(profileGeneration.ID()) {
 		return false
 	}
 	clk, ok := m.clocks[cfg].(*clock.TBC)
@@ -137,16 +137,16 @@ func (m *ClockManager) SetApplying(v bool) {
 	m.applyingProfiles.Store(v)
 }
 
-// SetApply binds the registered graph and new clock callbacks to an apply.
-func (m *ClockManager) SetApply(apply *event.Apply) {
-	// Clock registration and the event loop share the apply identity.
+// SetProfileGeneration binds the registered graph and new clock callbacks to a generation.
+func (m *ClockManager) SetProfileGeneration(generation *event.ProfileGeneration) {
+	// Clock registration and the event loop share the generation identity.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
-	m.apply = apply
+	m.profileGeneration = generation
 	m.publishStats()
 }
 
-// IsApplying reports whether a PTP profile apply is in progress.
+// IsApplying reports whether PTP profiles are being applied.
 func (m *ClockManager) IsApplying() bool {
 	return m.applyingProfiles.Load()
 }
@@ -235,8 +235,8 @@ func (m *ClockManager) AddClock(clk clock.Clock) error {
 	// Clock replacement and the event loop share the registered clock map.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
-	apply := m.apply
-	clk.SetEventLoopbackFunc(func(ev event.Event) { apply.Send(m.events, ev) })
+	generation := m.profileGeneration
+	clk.SetEventLoopbackFunc(func(ev event.Event) { generation.Send(m.events, ev) })
 	clk.SetOsClock(&m.osClock)
 	// Register the clock under every config name its events may arrive under. For a
 	// ptp4l-based clock this includes the ts2phc alias; for a composite HA clock it
@@ -255,13 +255,13 @@ func (m *ClockManager) AddClock(clk clock.Clock) error {
 // snapshotStats builds a detached snapshot while clockManagementMu is held.
 func (m *ClockManager) snapshotStats(requests []process.StatsRequest) process.EventStats {
 	stats := process.EventStats{
-		ApplyGeneration: m.apply.ID(),
-		Windows:         make(map[string]map[event.EventSource]utils.ROWindow),
-		States:          make(map[string]map[event.EventSource]event.PTPState),
-		ClockStates:     make(map[string]event.PTPState),
-		OSClockState:    m.osClock.State,
-		OSClockE3State:  m.osClock.E3State,
-		SourceQualified: make(map[string]bool),
+		ProfileGenerationID: m.profileGeneration.ID(),
+		Windows:             make(map[string]map[event.EventSource]utils.ROWindow),
+		States:              make(map[string]map[event.EventSource]event.PTPState),
+		ClockStates:         make(map[string]event.PTPState),
+		OSClockState:        m.osClock.State,
+		OSClockE3State:      m.osClock.E3State,
+		SourceQualified:     make(map[string]bool),
 	}
 	for _, req := range requests {
 		var data []*event.Data
@@ -436,7 +436,7 @@ func (m *ClockManager) ProcessEvent(ev event.Event) {
 	// Event processing and profile/clock changes share clock state.
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
-	if !m.apply.Accepts(ev.ApplyGeneration) {
+	if !m.profileGeneration.Accepts(ev.ProfileGenerationID) {
 		return
 	}
 	if observation, ok := ev.Data.(*event.PTPSourceObservation); ok {

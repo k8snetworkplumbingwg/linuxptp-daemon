@@ -136,12 +136,12 @@ type Daemon struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 
-	applyMu        sync.Mutex // profile apply, HardwareConfig updates and shutdown share hardware
-	apply          *event.Apply
-	cancelApply    context.CancelFunc
-	nextApply      uint64
-	retiring       <-chan struct{}
-	hwUpdateFailed bool
+	applyMu                 sync.Mutex // profile apply, HardwareConfig updates and shutdown share hardware
+	profileGeneration       *event.ProfileGeneration
+	cancelProfileGeneration context.CancelFunc
+	nextGenerationID        uint64
+	retiring                <-chan struct{}
+	hwUpdateFailed          bool
 
 	hwconfigs   *[]ptpv1.HwConfig
 	hwconfigsMu sync.Mutex // protects hwconfigs from concurrent GPSD goroutine writes
@@ -703,17 +703,17 @@ func (dn *Daemon) retireProfile() error {
 	pm := dn.processManager
 	pm.clockMgr.SetApplying(true)
 	if dn.retiring == nil {
-		if dn.cancelApply != nil {
-			dn.cancelApply() // both event loops reject new work from this point
+		if dn.cancelProfileGeneration != nil {
+			dn.cancelProfileGeneration() // both event loops reject new work from this point
 		}
 		done := make(chan struct{})
 		dn.retiring = done
 		go func() {
 			defer close(done)
 			dn.readyTracker.setConfig(false)
-			pm.retireApply()
+			pm.retireProfileGeneration()
 			if lm := leap.GetManager(); lm != nil {
-				lm.RetireApply()
+				lm.RetireProfileGeneration()
 			}
 			// Source actions still need the clock generation while draining pending losses.
 			pm.forEachProcess(closeSourceActions)
@@ -740,7 +740,7 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	// Profile updates and HardwareConfig changes share the same retirement.
 	dn.applyMu.Lock()
 	defer dn.applyMu.Unlock()
-	dn.nextApply++
+	dn.nextGenerationID++
 	if dn.hwUpdateFailed {
 		return fmt.Errorf("PTP apply blocked until HardwareConfig update succeeds")
 	}
@@ -748,9 +748,9 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 		return err
 	}
 	ctx, cancel := context.WithCancel(dn.ctx)
-	dn.apply, dn.cancelApply = &event.Apply{Generation: dn.nextApply, Context: ctx}, cancel
+	dn.profileGeneration, dn.cancelProfileGeneration = &event.ProfileGeneration{GenerationID: dn.nextGenerationID, Context: ctx}, cancel
 	pm := dn.processManager
-	pm.clockMgr.SetApply(dn.apply)
+	pm.clockMgr.SetProfileGeneration(dn.profileGeneration)
 	defer func() {
 		if applyErr != nil {
 			if err := dn.retireProfile(); err != nil {
@@ -763,7 +763,7 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	}()
 
 	profiles := dn.ptpUpdate.profilesSnapshot()
-	glog.Infof("Applying %d node profiles (generation %d)", len(profiles), dn.apply.ID())
+	glog.Infof("Applying %d node profiles (generation %d)", len(profiles), dn.profileGeneration.ID())
 
 	// Purge the alias store so stale interface→PHC mappings from a previous
 	// config application do not persist. All interfaces will be re-registered
@@ -894,14 +894,14 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	dn.populateHAInterfaces(&topology)
 
 	glog.Infof("All profiles applied, starting %d processes", len(dn.processManager.process))
-	dn.pluginManager.SetEventChannel(pm.eventsIn, dn.apply)
+	dn.pluginManager.SetEventChannel(pm.eventsIn, dn.profileGeneration)
 	if lm := leap.GetManager(); lm != nil {
-		lm.SetApply(dn.apply)
+		lm.SetProfileGeneration(dn.profileGeneration)
 	}
-	pm.installApply(dn.apply) // the complete graph must precede the first producer
+	pm.installProfileGeneration(dn.profileGeneration) // the complete graph must precede the first producer
 	if startErr := pm.StartProcesses(dn.ctx); startErr != nil {
 		var failures initialStartFailures
-		if !errors.As(startErr, &failures) || !dn.apply.Active() {
+		if !errors.As(startErr, &failures) || !dn.profileGeneration.Active() {
 			return startErr
 		}
 		glog.Errorf("PTP profile installed with startup errors; retrying on the reconciliation ticker: %v", startErr)
@@ -1083,7 +1083,7 @@ func (dn *Daemon) createProcesses(runID int, nodeProfile *ptpv1.PtpProfile, topo
 			} else {
 				// TODO addScheduling
 				pmcProcess := NewPMCProcess(runID, dn.processManager.eventsIn, clockType, nodeProfile, time.Duration(dn.pmcPollInterval)*time.Second)
-				pmcProcess.apply = dn.apply
+				pmcProcess.profileGeneration = dn.profileGeneration
 				ptpProc.depProcess = append(ptpProc.depProcess, pmcProcess)
 			}
 			dprocess = ptpProc
@@ -1268,11 +1268,11 @@ func (dn *Daemon) initHardware(nodeProfile *ptpv1.PtpProfile, pluginErrors []err
 
 func processConfigFor(dprocess *ptpProcess, clockType event.ClockType, eventCh chan event.Event) config.ProcessConfig {
 	cfg := config.ProcessConfig{
-		ClockType:       clockType,
-		ConfigName:      dprocess.configName,
-		EventChannel:    eventCh,
-		InitialPTPState: event.PTP_FREERUN,
-		Apply:           dprocess.apply,
+		ClockType:         clockType,
+		ConfigName:        dprocess.configName,
+		EventChannel:      eventCh,
+		InitialPTPState:   event.PTP_FREERUN,
+		ProfileGeneration: dprocess.profileGeneration,
 	}
 	if dprocess.ptpClockThreshold != nil {
 		cfg.GMThreshold = config.Threshold{
@@ -1337,7 +1337,7 @@ func (dn *Daemon) setupGPSDAndGPSPipe(nodeProfile *ptpv1.PtpProfile, dprocess *p
 
 	// init gpspipe
 	gpsPipeProcess := NewGpsPipeProcess(dprocess.messageTag, nodeProfile, dn.processManager.eventsIn, dprocess.configName)
-	gpsPipeProcess.(*GpsPipe).apply = dn.apply
+	gpsPipeProcess.(*GpsPipe).profileGeneration = dn.profileGeneration
 	dprocess.depProcess = append(dprocess.depProcess, gpsPipeProcess)
 
 	// Ts2phc startup condition

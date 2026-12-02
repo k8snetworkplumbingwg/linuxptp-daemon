@@ -439,48 +439,48 @@ type Event struct {
 	Reset      bool      // reset data on ptp deletes or process died
 	Data       EventData // typed payload, or nil for reset events
 
-	ApplyGeneration uint64 `json:"-"`
+	ProfileGenerationID uint64 `json:"-"`
 }
 
-// Apply is the immutable identity and cancellation scope captured by producers.
-type Apply struct {
-	Generation uint64
-	Context    context.Context
+// ProfileGeneration identifies a profile application's lifetime and cancellation scope.
+type ProfileGeneration struct {
+	GenerationID uint64
+	Context      context.Context
 }
 
-// ID returns zero for standalone producers without an apply scope.
-func (a *Apply) ID() uint64 {
-	if a == nil {
+// ID returns zero for standalone producers without a profile generation.
+func (g *ProfileGeneration) ID() uint64 {
+	if g == nil {
 		return 0
 	}
-	return a.Generation
+	return g.GenerationID
 }
 
-// Accepts rejects facts from a different or retired apply.
-func (a *Apply) Accepts(generation uint64) bool {
-	return generation == a.ID() && a.Active()
+// Accepts rejects facts from a different or retired profile generation.
+func (g *ProfileGeneration) Accepts(generation uint64) bool {
+	return generation == g.ID() && g.Active()
 }
 
 // Active reports whether the scope still admits work.
-func (a *Apply) Active() bool { return a == nil || a.Context.Err() == nil }
+func (g *ProfileGeneration) Active() bool { return g == nil || g.Context.Err() == nil }
 
 // Stamp attaches the captured identity without changing delivery policy.
-func (a *Apply) Stamp(ev Event) Event {
-	ev.ApplyGeneration = a.ID()
+func (g *ProfileGeneration) Stamp(ev Event) Event {
+	ev.ProfileGenerationID = g.ID()
 	return ev
 }
 
 // Send lets retirement release blocking publishers, including process footers.
-func (a *Apply) Send(ch chan<- Event, ev Event) {
-	if ch == nil || !a.Active() {
+func (g *ProfileGeneration) Send(ch chan<- Event, ev Event) {
+	if ch == nil || !g.Active() {
 		return
 	}
 	var done <-chan struct{}
-	if a != nil {
-		done = a.Context.Done()
+	if g != nil {
+		done = g.Context.Done()
 	}
 	select {
-	case ch <- a.Stamp(ev):
+	case ch <- g.Stamp(ev):
 	case <-done:
 	}
 }

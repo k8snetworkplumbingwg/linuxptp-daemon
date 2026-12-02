@@ -157,7 +157,7 @@ func (p *ptpProcess) runSourceActions() {
 			qlf.mu.Unlock()
 			continue
 		}
-		if qualified && (closed || !p.apply.Active() || (ctx != nil && ctx.Err() != nil)) {
+		if qualified && (closed || !p.profileGeneration.Active() || (ctx != nil && ctx.Err() != nil)) {
 			continue
 		}
 		if err := p.applySourceCondition(qualified); err != nil {
@@ -199,7 +199,7 @@ func (p *ptpProcess) observeSource(port string, observation *event.PTPSourceObse
 	observation.ClockID = qlf.clockID
 	ev := event.Event{Source: event.PTP4l, CfgName: p.configName, IFace: port, ClockType: p.clockType, Time: time.Now().UnixMilli(), Data: observation}
 	select {
-	case p.eventCh <- p.apply.Stamp(ev):
+	case p.eventCh <- p.profileGeneration.Stamp(ev):
 		qlf.mu.Unlock()
 		return
 	default:
@@ -211,13 +211,13 @@ func (p *ptpProcess) observeSource(port string, observation *event.PTPSourceObse
 func (p *ptpProcess) finishSourceRun() {
 	qlf := p.sourceQualification
 	qlf.close()
-	if !p.apply.Active() {
+	if !p.profileGeneration.Active() {
 		return // The retiring profile is discarding the clock.
 	}
 	qlf.mu.Lock()
 	generation := qlf.generation
 	qlf.mu.Unlock()
-	if p.dn.processManager.clockMgr.EndSourceRun(p.configName, generation, p.apply) {
+	if p.dn.processManager.clockMgr.EndSourceRun(p.configName, generation, p.profileGeneration) {
 		// Apply a terminal loss directly: the exited child no longer accepts updates.
 		if err := p.applySourceCondition(false); err != nil {
 			glog.Errorf("PTPSourceQualified hardware loss on exit profile=%s: %v", getProfileName(p.nodeProfile), err)

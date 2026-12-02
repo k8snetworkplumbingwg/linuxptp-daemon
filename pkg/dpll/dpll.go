@@ -401,7 +401,7 @@ func (d *DpllConfig) emitProcessStatus(status int64) {
 	if d.processConfig.EventChannel == nil {
 		return
 	}
-	d.processConfig.Apply.Send(d.processConfig.EventChannel, event.ProcessStatusEvent(event.DPLL, d.processConfig.ConfigName, d.processConfig.ClockType, d.iface, status))
+	d.processConfig.ProfileGeneration.Send(d.processConfig.EventChannel, event.ProcessStatusEvent(event.DPLL, d.processConfig.ConfigName, d.processConfig.ClockType, d.iface, status))
 }
 
 // Start begins DPLL monitoring.
@@ -430,7 +430,7 @@ func (d *DpllConfig) run() {
 	go func() {
 		defer d.wg.Done()
 		defer func() {
-			if !d.processConfig.Apply.Active() {
+			if !d.processConfig.ProfileGeneration.Active() {
 				d.requestStop() // Release any holdover worker even before ProcessManager calls Stop.
 			}
 			d.workers.Wait() // netlink has closed, so no new holdover work can be added
@@ -443,7 +443,7 @@ func (d *DpllConfig) run() {
 		}()
 		// The monitor and Stop share the child state.
 		d.Lock()
-		if d.closing || !d.processConfig.Apply.Active() {
+		if d.closing || !d.processConfig.ProfileGeneration.Active() {
 			d.Unlock()
 			return
 		}
@@ -597,7 +597,7 @@ func (d *DpllConfig) nlUpdateState(devices []*nl.DoDeviceGetReply, pins []*nl.Pi
 func (d *DpllConfig) applyStateUpdate(devices []*nl.DoDeviceGetReply, pins []*nl.PinInfo) {
 	d.Lock()
 	defer d.Unlock()
-	if !d.closing && d.processConfig.Apply.Active() && d.nlUpdateState(devices, pins) {
+	if !d.closing && d.processConfig.ProfileGeneration.Active() && d.nlUpdateState(devices, pins) {
 		d.stateDecision()
 	}
 }
@@ -670,10 +670,10 @@ func (d *DpllConfig) MonitorDpllMock() {
 
 // MonitorDpllNetlink monitors DPLL through netlink
 func (d *DpllConfig) MonitorDpllNetlink() {
-	apply := d.processConfig.Apply
+	generation := d.processConfig.ProfileGeneration
 	ctx := context.Background()
-	if apply != nil {
-		ctx = apply.Context
+	if generation != nil {
+		ctx = generation.Context
 	}
 	for !d.monitorStopping() {
 		retryDelay := 250 * time.Millisecond
@@ -696,11 +696,11 @@ func (d *DpllConfig) MonitorDpllNetlink() {
 		}
 	}
 	glog.Infof("terminating netlink dpll monitoring (%s)", d.iface)
-	if !apply.Active() || d.processConfig.EventChannel == nil {
+	if !generation.Active() || d.processConfig.EventChannel == nil {
 		return
 	}
 	select {
-	case d.processConfig.EventChannel <- apply.Stamp(event.Event{
+	case d.processConfig.EventChannel <- generation.Stamp(event.Event{
 		Source: event.DPLL, IFace: d.iface, CfgName: d.processConfig.ConfigName,
 		ClockType: d.processConfig.ClockType, Time: time.Now().UnixMilli(), Reset: true,
 	}):
@@ -714,7 +714,7 @@ func (d *DpllConfig) monitorStopping() bool {
 	case <-d.stopCh:
 		return true
 	default:
-		return !d.processConfig.Apply.Active()
+		return !d.processConfig.ProfileGeneration.Active()
 	}
 }
 
@@ -757,7 +757,7 @@ func (d *DpllConfig) monitorNetlinkConn(ctx context.Context, c *genetlink.Conn) 
 	receiver.Go(func() error { return d.monitorNtf(c) })
 	select {
 	case <-d.stopCh:
-	case <-ctx.Done(): // Apply canceled or receiver failed.
+	case <-ctx.Done(): // Profile generation canceled or receiver failed.
 	}
 	d.closeNetlinkMonitor(c) // Unblock Receive before joining the listener.
 	err := receiver.Wait()
@@ -901,7 +901,7 @@ func (d *DpllConfig) sendDpllEvent() {
 		Data:       dpllData,
 	}
 	select {
-	case d.processConfig.EventChannel <- d.processConfig.Apply.Stamp(eventData):
+	case d.processConfig.EventChannel <- d.processConfig.ProfileGeneration.Stamp(eventData):
 		glog.Infof("dpll event sent for (%s): state %v, Offset %s, In spec %v, Source %v lost %v, On holdover %v",
 			d.iface, d.state, d.phaseOffsetStr(), d.inSpec, d.dependsOn[0], d.sourceLost, d.holdoverStop != nil)
 	default:
@@ -980,7 +980,7 @@ func (d *DpllConfig) holdover(stop <-chan struct{}) {
 			}
 		case <-timeout.C:
 			d.Lock()
-			if d.holdoverStop != stop || !d.processConfig.Apply.Active() {
+			if d.holdoverStop != stop || !d.processConfig.ProfileGeneration.Active() {
 				d.Unlock()
 				return
 			}
@@ -1008,7 +1008,7 @@ func (d *DpllConfig) advanceHoldover(stop <-chan struct{}, elapsed time.Duration
 	d.Lock()
 	defer d.Unlock()
 	// Relock (and even a new holdover) can occur during the estimate.
-	if d.holdoverStop != stop || !d.processConfig.Apply.Active() {
+	if d.holdoverStop != stop || !d.processConfig.ProfileGeneration.Active() {
 		return true
 	}
 	if err != nil || offset < 0 {

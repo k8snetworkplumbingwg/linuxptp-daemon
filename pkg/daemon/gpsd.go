@@ -143,7 +143,7 @@ func (g *GPSD) sendGNSSEvent(ev event.Event) {
 		ch = g.processConfig.EventChannel
 	}
 	select {
-	case ch <- g.processConfig.Apply.Stamp(ev):
+	case ch <- g.processConfig.ProfileGeneration.Stamp(ev):
 	default:
 		glog.Errorf("GNSS EVENT CHANNEL FULL for %s: DROPPING event", g.ConfigName())
 	}
@@ -252,7 +252,7 @@ func (g *GPSD) run() {
 				glog.Infof("Process %s exited unexpectedly", g.name)
 			}
 			g.ProcessStatus(PtpProcessDown)
-			sendProcessStatusEvent(g.processConfig.Apply, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessDown)
+			sendProcessStatusEvent(g.processConfig.ProfileGeneration, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessDown)
 		}()
 
 		g.execMutex.RLock()
@@ -284,7 +284,7 @@ func (g *GPSD) run() {
 		g.state = process.Running
 		g.execMutex.Unlock()
 		g.ProcessStatus(PtpProcessUp)
-		sendProcessStatusEvent(g.processConfig.Apply, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp)
+		sendProcessStatusEvent(g.processConfig.ProfileGeneration, g.eventCh, event.GPSD, cfgNameFromMessageTag(g.messageTag), g.ClockType(), g.gmInterface, PtpProcessUp)
 
 		err = cmd.Wait()
 		if err != nil {
@@ -442,7 +442,7 @@ func (g *GPSD) processGNSSMessage(message ublox.Message) bool {
 func (g *GPSD) processTimeLs(timels ublox.TimeLs) {
 	if manager := leap.GetManager(); manager != nil {
 		select {
-		case manager.UbloxLsInd <- leap.TimeLsIndication{TimeLs: timels, Generation: g.processConfig.Apply.ID()}:
+		case manager.UbloxLsInd <- leap.TimeLsIndication{TimeLs: timels, ProfileGenerationID: g.processConfig.ProfileGeneration.ID()}:
 		case <-time.After(100 * time.Millisecond):
 			glog.Infof("failed to send leap event updates")
 		}

@@ -149,7 +149,7 @@ func processParsedMetrics(process *ptpProcess, ptpMetrics *parser.Metrics) {
 		// and must not become the clock's leading interface.
 		if (process.clockType == event.BC || process.clockType == event.OC) && masterIfaceResolved && ptpMetrics.Iface != master {
 			select {
-			case process.eventCh <- process.apply.Stamp(event.Event{
+			case process.eventCh <- process.profileGeneration.Stamp(event.Event{
 				Source:    event.PTP4l,
 				CfgName:   configName,
 				IFace:     ptpMetrics.Iface,
@@ -180,7 +180,7 @@ func processParsedMetrics(process *ptpProcess, ptpMetrics *parser.Metrics) {
 			data = od
 		}
 		select {
-		case process.eventCh <- process.apply.Stamp(event.Event{
+		case process.eventCh <- process.profileGeneration.Stamp(event.Event{
 			Source:     event.TS2PHC,
 			CfgName:    configName,
 			IFace:      ptpMetrics.Iface, // use real interface name in event/log
@@ -194,7 +194,7 @@ func processParsedMetrics(process *ptpProcess, ptpMetrics *parser.Metrics) {
 		}
 	case event.Phc2SysProcessName:
 		select {
-		case process.eventCh <- process.apply.Stamp(event.Event{
+		case process.eventCh <- process.profileGeneration.Stamp(event.Event{
 			Source:    event.PHC2SYS,
 			CfgName:   configName,
 			IFace:     ptpMetrics.Iface,
@@ -209,7 +209,7 @@ func processParsedMetrics(process *ptpProcess, ptpMetrics *parser.Metrics) {
 		}
 	case event.ChronydProcessName:
 		select {
-		case process.eventCh <- process.apply.Stamp(event.Event{
+		case process.eventCh <- process.profileGeneration.Stamp(event.Event{
 			Source:    event.CHRONYD,
 			CfgName:   configName,
 			IFace:     ptpMetrics.Iface,
@@ -270,7 +270,7 @@ func processPtp4lEvent(process *ptpProcess, ptpEvent *parser.PTPEvent) {
 					// LOCKED→HOLDOVER decision and the holdover timer. Do not emit
 					// clock_state here — clockmgr emits it from the BCClock verdict.
 					select {
-					case process.eventCh <- process.apply.Stamp(event.Event{
+					case process.eventCh <- process.profileGeneration.Stamp(event.Event{
 						Source:    event.PTP4l,
 						CfgName:   configName,
 						IFace:     interfaceName,
@@ -303,7 +303,7 @@ func processPhc2sysSelectedSource(process *ptpProcess, ptpEvent *parser.PTPEvent
 		return
 	}
 	select {
-	case process.eventCh <- process.apply.Stamp(event.Event{
+	case process.eventCh <- process.profileGeneration.Stamp(event.Event{
 		Source:    event.PHC2SYS,
 		CfgName:   configName,
 		IFace:     ptpEvent.Iface,

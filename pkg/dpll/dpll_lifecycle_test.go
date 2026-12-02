@@ -41,13 +41,13 @@ func (s *notificationSocket) Receive() ([]netlink.Message, error) {
 }
 
 func TestDpllNetlinkRedialsOnlyWhileActive(t *testing.T) {
-	for _, reason := range []string{"stop", "apply canceled", "receive failure"} {
+	for _, reason := range []string{"stop", "generation canceled", "receive failure"} {
 		t.Run(reason, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				d := &DpllConfig{stopCh: make(chan struct{}), processConfig: config.ProcessConfig{
-					Apply: &event.Apply{Generation: 1, Context: ctx},
+					ProfileGeneration: &event.ProfileGeneration{GenerationID: 1, Context: ctx},
 				}}
 				socket := &notificationSocket{closed: make(chan struct{}), failed: make(chan struct{}), release: make(chan struct{})}
 				c := genetlink.NewConn(netlink.NewConn(socket, 0))
@@ -57,7 +57,7 @@ func TestDpllNetlinkRedialsOnlyWhileActive(t *testing.T) {
 				switch reason {
 				case "stop":
 					close(d.stopCh)
-				case "apply canceled":
+				case "generation canceled":
 					cancel()
 				case "receive failure":
 					close(socket.failed)
@@ -167,11 +167,11 @@ func TestDpllRetirementWaitsForNotificationWork(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		events := make(chan event.Event, 2)
-		apply := &event.Apply{Generation: 5, Context: ctx}
+		generation := &event.ProfileGeneration{GenerationID: 5, Context: ctx}
 		d := NewDpll(1, 10, 2, 5, "ens01", []event.EventSource{event.GNSS}, MOCK, nil, 0, 0, 0,
-			config.ProcessConfig{Apply: apply, EventChannel: events}, &ptpv1.PtpProfile{})
+			config.ProcessConfig{ProfileGeneration: generation, EventChannel: events}, &ptpv1.PtpProfile{})
 		require.NoError(t, d.Start(ctx))
-		require.Equal(t, apply.ID(), (<-events).ApplyGeneration)
+		require.Equal(t, generation.ID(), (<-events).ProfileGenerationID)
 		release := make(chan struct{})
 		d.workers.Go(func() { <-release })
 		cancel()

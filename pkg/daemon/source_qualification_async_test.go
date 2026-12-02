@@ -282,7 +282,7 @@ func TestPtp4lExitDrainsSourceActionsBeforePinReset(t *testing.T) {
 		qualify() // Queue a loss and another enable behind the blocked enable.
 		old, ok := cm.SourceQualification(p.configName)
 		require.True(t, ok && old.Qualified)
-		require.NoError(t, cmd.Signal(syscall.SIGKILL)) // Exit without stopping the apply.
+		require.NoError(t, cmd.Signal(syscall.SIGKILL)) // Exit without retiring the profile generation.
 		synctest.Wait()
 		require.Empty(t, calls, "pin reset must wait for the in-flight enable")
 		finish()
@@ -311,11 +311,11 @@ func TestProcessUpdateRejectsStaleGenerationsAndWrongTarget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, cm := newSourceTestProcess(t)
 		ctx := context.Background()
-		apply := &event.Apply{Generation: 2, Context: ctx}
-		p.apply = apply
-		cm.SetApply(apply)
+		generation := &event.ProfileGeneration{GenerationID: 2, Context: ctx}
+		p.profileGeneration = generation
+		cm.SetProfileGeneration(generation)
 		pm := p.dn.processManager
-		pm.installApply(apply)
+		pm.installProfileGeneration(generation)
 		pm.eventsOut = make(chan event.Event, 10)
 		calls := make(chan bool, 10)
 		release := make(chan struct{})
@@ -329,7 +329,7 @@ func TestProcessUpdateRejectsStaleGenerationsAndWrongTarget(t *testing.T) {
 
 		qlf := p.sourceQualification
 		update := &event.ProcessUpdate{SourceQualification: event.SourceQualification{Generation: qlf.generation}}
-		ev := apply.Stamp(event.Event{Source: event.PTP4l, CfgName: p.configName, Data: update})
+		ev := generation.Stamp(event.Event{Source: event.PTP4l, CfgName: p.configName, Data: update})
 		pm.dispatchEvent(ctx, ev)
 		synctest.Wait()
 		require.Len(t, calls, 1)
@@ -337,7 +337,7 @@ func TestProcessUpdateRejectsStaleGenerationsAndWrongTarget(t *testing.T) {
 
 		update.Qualified = true
 		pm.dispatchEvent(ctx, ev) // An old enable is queued behind the in-flight write.
-		cm.ProcessEvent(apply.Stamp(event.Event{Source: event.PTP4l, CfgName: p.configName, Reset: true}))
+		cm.ProcessEvent(generation.Stamp(event.Event{Source: event.PTP4l, CfgName: p.configName, Reset: true}))
 		pm.dispatchEvent(ctx, ev) // Old feedback that arrived after the clock reset.
 		finish()
 		synctest.Wait()
@@ -349,7 +349,7 @@ func TestProcessUpdateRejectsStaleGenerationsAndWrongTarget(t *testing.T) {
 		pm.dispatchEvent(ctx, ev) // Stale source generation after the restart.
 		update.Generation = current.Generation
 		stale := ev
-		stale.ApplyGeneration--
+		stale.ProfileGenerationID--
 		pm.dispatchEvent(ctx, stale)
 		wrong := ev
 		wrong.CfgName = "ptp4l.1.config"

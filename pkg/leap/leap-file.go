@@ -36,10 +36,10 @@ const (
 	pmcWindowEndSeconds    = 60
 )
 
-// TimeLsIndication retains the apply that owned the GPSD receiver.
+// TimeLsIndication retains the profile generation that owned the GPSD receiver.
 type TimeLsIndication struct {
 	ublox.TimeLs
-	Generation uint64
+	ProfileGenerationID uint64
 }
 
 type LeapManager struct {
@@ -47,10 +47,10 @@ type LeapManager struct {
 	runOnce   sync.Once
 	closeOnce sync.Once
 	// Ublox GNSS leap time indications channel
-	UbloxLsInd chan TimeLsIndication
-	applyMu    sync.Mutex // the leap loop and profile retirement share GNSS and PMC admission
-	apply      *event.Apply
-	retired    bool
+	UbloxLsInd        chan TimeLsIndication
+	generationMu      sync.Mutex // the leap loop and profile retirement share GNSS and PMC admission
+	profileGeneration *event.ProfileGeneration
+	retired           bool
 	// Close channel
 	Close chan bool
 	// ts2phc path of leap-seconds.list file
@@ -186,21 +186,21 @@ func (l *LeapManager) SetPtp4lConfigPath(path string) {
 	l.ptp4lConfigPath = path
 }
 
-// RetireApply waits for admitted leap work without stopping the node-wide loop.
-func (l *LeapManager) RetireApply() {
-	l.applyMu.Lock()
-	defer l.applyMu.Unlock()
+// RetireProfileGeneration waits for admitted leap work without stopping the node-wide loop.
+func (l *LeapManager) RetireProfileGeneration() {
+	l.generationMu.Lock()
+	defer l.generationMu.Unlock()
 	l.retired = true
 	l.SetPtp4lConfigPath("")
 	l.pmcLeapSent = false
 	l.SetAllowedLeapSources(map[uint8]bool{ublox.LeapSourceGPS: true})
 }
 
-// SetApply admits the fully installed profile's GNSS indications and PMC work.
-func (l *LeapManager) SetApply(apply *event.Apply) {
-	l.applyMu.Lock()
-	defer l.applyMu.Unlock()
-	l.apply, l.retired = apply, false
+// SetProfileGeneration admits the installed profile's GNSS indications and PMC work.
+func (l *LeapManager) SetProfileGeneration(generation *event.ProfileGeneration) {
+	l.generationMu.Lock()
+	defer l.generationMu.Unlock()
+	l.profileGeneration, l.retired = generation, false
 }
 
 // SetAllowedLeapSources configures which GNSS leap second sources
@@ -317,11 +317,11 @@ func (l *LeapManager) run() {
 	for {
 		select {
 		case v := <-l.UbloxLsInd:
-			l.applyMu.Lock()
-			if !l.retired && l.apply.Accepts(v.Generation) {
+			l.generationMu.Lock()
+			if !l.retired && l.profileGeneration.Accepts(v.ProfileGenerationID) {
 				l.handleLeapIndication(&v.TimeLs)
 			}
-			l.applyMu.Unlock()
+			l.generationMu.Unlock()
 		case <-l.Close:
 			return
 		case <-ticker.C:
@@ -334,9 +334,9 @@ func (l *LeapManager) maintain() {
 	if l.retryUpdate {
 		l.updateLeapConfigmap()
 	}
-	l.applyMu.Lock()
-	defer l.applyMu.Unlock()
-	if l.retired || !l.apply.Active() {
+	l.generationMu.Lock()
+	defer l.generationMu.Unlock()
+	if l.retired || !l.profileGeneration.Active() {
 		return
 	}
 	l.mu.RLock()

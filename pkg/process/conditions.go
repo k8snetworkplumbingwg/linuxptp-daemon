@@ -16,13 +16,13 @@ import (
 // ClockStates and the OS states are kept separate: a source's readiness must not
 // depend on a composite state that includes a process it is about to start.
 type EventStats struct {
-	ApplyGeneration uint64
-	Windows         map[string]map[event.EventSource]utils.ROWindow
-	States          map[string]map[event.EventSource]event.PTPState
-	ClockStates     map[string]event.PTPState
-	OSClockState    event.PTPState
-	OSClockE3State  event.PTPState
-	SourceQualified map[string]bool // explicit upstream readiness, not composite clock lock
+	ProfileGenerationID uint64
+	Windows             map[string]map[event.EventSource]utils.ROWindow
+	States              map[string]map[event.EventSource]event.PTPState
+	ClockStates         map[string]event.PTPState
+	OSClockState        event.PTPState
+	OSClockE3State      event.PTPState
+	SourceQualified     map[string]bool // explicit upstream readiness, not composite clock lock
 }
 
 // StatsRequest identifies a clock source whose evaluated state and optional

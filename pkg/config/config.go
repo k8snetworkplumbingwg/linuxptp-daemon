@@ -112,12 +112,12 @@ func GetKubeConfig() (*rest.Config, error) {
 }
 
 type ProcessConfig struct {
-	Apply           *event.Apply
-	ClockType       event.ClockType
-	ConfigName      string
-	EventChannel    chan<- event.Event
-	GMThreshold     Threshold
-	InitialPTPState event.PTPState
+	ProfileGeneration *event.ProfileGeneration
+	ClockType         event.ClockType
+	ConfigName        string
+	EventChannel      chan<- event.Event
+	GMThreshold       Threshold
+	InitialPTPState   event.PTPState
 }
 type Threshold struct {
 	Max             int64

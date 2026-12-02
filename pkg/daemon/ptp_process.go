@@ -37,19 +37,19 @@ var tbcPinResetMu sync.Mutex
 
 // ExecProcess base Process for
 type ExecProcess struct {
-	name       string
-	configName string
-	configPath string
-	messageTag string
-	logFilters []*logfilter.LogFilter
-	eventCh    chan event.Event
-	apply      *event.Apply
-	runDone    chan struct{}
-	stopCh     chan struct{}
-	conditions map[process.Action]process.Condition
-	state      process.State
-	wg         sync.WaitGroup
-	execMutex  sync.RWMutex
+	name              string
+	configName        string
+	configPath        string
+	messageTag        string
+	logFilters        []*logfilter.LogFilter
+	eventCh           chan event.Event
+	profileGeneration *event.ProfileGeneration
+	runDone           chan struct{}
+	stopCh            chan struct{}
+	conditions        map[process.Action]process.Condition
+	state             process.State
+	wg                sync.WaitGroup
+	execMutex         sync.RWMutex
 }
 
 // State returns the current process state of ExecProcess.
@@ -208,7 +208,7 @@ func (p *ptpProcess) sendPtp4lOffsetEvent() {
 	avgOffset := int64(p.tBCAttributes.offsetEventWindow.Mean())
 	glog.Infof("PTP4l offset event: %d", avgOffset)
 	select {
-	case p.eventCh <- p.apply.Stamp(event.Event{
+	case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 		Source:    event.PTP4l,
 		CfgName:   p.configName,
 		IFace:     p.tBCAttributes.activeTRPort(),
@@ -324,7 +324,7 @@ func (p *ptpProcess) processTBCTransitionLegacy(output string, pm *plugin.Plugin
 // chronyd prefix, plugin processing, clock ID replacement, log filtering,
 // metrics extraction, TBC transition check, and HA failover.
 func (p *ptpProcess) processOutput(output string) string {
-	if !p.apply.Active() {
+	if !p.profileGeneration.Active() {
 		return output
 	}
 	if p.name == event.ChronydProcessName {
@@ -431,7 +431,7 @@ func (p *ptpProcess) run(done chan struct{}) {
 	cmd.RedirectStderrToStdout()
 
 	p.execMutex.Lock()
-	if p.state == process.Stopping || !p.apply.Active() {
+	if p.state == process.Stopping || !p.profileGeneration.Active() {
 		p.execMutex.Unlock()
 		_ = cmdReader.Close()
 		return
@@ -445,7 +445,7 @@ func (p *ptpProcess) run(done chan struct{}) {
 	p.state = process.Running
 	p.execMutex.Unlock()
 	processStatus(p.name, p.messageTag, PtpProcessUp)
-	sendProcessStatusEvent(p.apply, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp)
+	sendProcessStatusEvent(p.profileGeneration, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessUp)
 
 	if p.name == event.Ts2PhcProcessName {
 		p.resetPollCycle()
@@ -481,7 +481,7 @@ func (p *ptpProcess) runCleanup() {
 		glog.Infof("Process %s exited unexpectedly", p.name)
 	}
 	processStatus(p.name, p.messageTag, PtpProcessDown)
-	sendProcessStatusEvent(p.apply, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessDown)
+	sendProcessStatusEvent(p.profileGeneration, p.eventCh, event.EventSource(p.name), p.configName, p.clockType, "", PtpProcessDown)
 	p.updateGMStatusOnProcessDown(p.name)
 }
 
@@ -593,7 +593,7 @@ func (p *ptpProcess) processTs2PhcEvents(ptpOffset float64, source string, iface
 
 	if source == event.Ts2PhcProcessName { // for ts2phc send it to event to create metrics and events
 		select {
-		case p.eventCh <- p.apply.Stamp(event.Event{
+		case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 			Source:     event.TS2PHC,
 			CfgName:    p.configName,
 			IFace:      iface,
@@ -690,7 +690,7 @@ func (p *ptpProcess) updateGMStatusOnProcessDown(process string) {
 		// Reset the entire event subsystem
 		// (this nullifies the remaining pieces in the event data if ts2phc was killed during ptp profile change)
 		select {
-		case p.eventCh <- p.apply.Stamp(event.Event{
+		case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 			Source:  event.TS2PHC,
 			CfgName: p.configName,
 			Reset:   true,
@@ -795,7 +795,7 @@ func (p *ptpProcess) processSynceEvents(logEntry synce.LogEntry) {
 	if populated {
 		glog.Info(data)
 		select {
-		case p.eventCh <- p.apply.Stamp(event.Event{
+		case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 			Source:     event.SYNCE,
 			CfgName:    p.configName,
 			IFace:      iface,
@@ -875,7 +875,7 @@ func (p *ptpProcess) sendPtp4lStateEvent() {
 	}
 	_ = clockID // Ensure linter sees the variable as used
 	select {
-	case p.eventCh <- p.apply.Stamp(event.Event{
+	case p.eventCh <- p.profileGeneration.Stamp(event.Event{
 		Source:    event.PTP4l,
 		CfgName:   p.configName,
 		IFace:     p.tBCAttributes.activeTRPort(),
@@ -1021,13 +1021,13 @@ func confFor(name string, profile *ptpv1.PtpProfile) *string {
 func newPtpProcess(name, configFile, configPath, socketPath, messageTag string, nodeProfile *ptpv1.PtpProfile, clockType event.ClockType, dn *Daemon) *ptpProcess {
 	return &ptpProcess{
 		ExecProcess: ExecProcess{
-			name:       name,
-			configName: configFile,
-			configPath: configPath,
-			messageTag: messageTag,
-			logFilters: logfilter.GetLogFilters(name, messageTag, nodeProfile.PtpSettings),
-			eventCh:    dn.processManager.eventsIn,
-			apply:      dn.apply,
+			name:              name,
+			configName:        configFile,
+			configPath:        configPath,
+			messageTag:        messageTag,
+			logFilters:        logfilter.GetLogFilters(name, messageTag, nodeProfile.PtpSettings),
+			eventCh:           dn.processManager.eventsIn,
+			profileGeneration: dn.profileGeneration,
 		},
 		socketPath:        socketPath,
 		depProcess:        []process.Process{},

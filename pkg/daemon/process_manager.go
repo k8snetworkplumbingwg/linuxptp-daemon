@@ -20,13 +20,13 @@ const waitingProcessReconcileInterval = 10 * time.Second
 // Processes in ProcessManager will be started
 // or stopped simultaneously.
 type ProcessManager struct {
-	eventMu      sync.Mutex // event loop and retirement share the installed graph and starts
-	apply        *event.Apply
-	startTick    uint64
-	lastStart    map[process.Process]uint64
-	starts       map[process.Process]*processStart
-	starting     *processStart
-	initialStart *initialStart
+	eventMu           sync.Mutex // event loop and retirement share the installed graph and starts
+	profileGeneration *event.ProfileGeneration
+	startTick         uint64
+	lastStart         map[process.Process]uint64
+	starts            map[process.Process]*processStart
+	starting          *processStart
+	initialStart      *initialStart
 
 	process       []process.Process
 	eventsIn      chan event.Event
@@ -41,7 +41,7 @@ type ProcessManager struct {
 }
 
 type initialStart struct {
-	apply             *event.Apply
+	profileGeneration *event.ProfileGeneration
 	result            chan error
 	firstAttemptsLeft int
 	errs              []error
@@ -108,16 +108,16 @@ func (pm *ProcessManager) startProcess(ctx context.Context, p process.Process, r
 func (pm *ProcessManager) StartProcesses(ctx context.Context) error {
 	pm.startEvents(ctx)
 	pm.eventMu.Lock()
-	apply := pm.apply
+	generation := pm.profileGeneration
 	pm.eventMu.Unlock()
-	if apply != nil {
-		ctx = apply.Context
+	if generation != nil {
+		ctx = generation.Context
 	}
 	var stop <-chan struct{}
 	if pm.daemon != nil {
 		stop = pm.daemon.stopCh // Run may still be waiting for startup when main signals shutdown.
 	}
-	req := &initialStart{apply: apply, result: make(chan error, 1)}
+	req := &initialStart{profileGeneration: generation, result: make(chan error, 1)}
 	for requests := pm.startRequests; ; {
 		select {
 		case requests <- req:
@@ -134,7 +134,7 @@ func (pm *ProcessManager) StartProcesses(ctx context.Context) error {
 	}
 }
 
-// startEvents starts one event loop shared by successive profile applies.
+// startEvents starts one event loop shared by successive profile generations.
 func (pm *ProcessManager) startEvents(ctx context.Context) {
 	pm.processOnce.Do(func() {
 		pm.startRequests = make(chan *initialStart)
@@ -146,11 +146,11 @@ func (pm *ProcessManager) startEvents(ctx context.Context) {
 	})
 }
 
-// queueInitialStarts admits the first-attempt batch only if its apply is still current and active.
+// queueInitialStarts admits the first-attempt batch only if its generation is still current and active.
 func (pm *ProcessManager) queueInitialStarts(req *initialStart) {
 	pm.eventMu.Lock()
 	defer pm.eventMu.Unlock()
-	if pm.apply != req.apply || !req.apply.Active() {
+	if pm.profileGeneration != req.profileGeneration || !req.profileGeneration.Active() {
 		req.result <- context.Canceled
 		return
 	}
@@ -200,8 +200,8 @@ func (pm *ProcessManager) queueStart(start processStart) *processStart {
 func (pm *ProcessManager) nextStart(ctx context.Context) *processStart {
 	pm.eventMu.Lock()
 	defer pm.eventMu.Unlock()
-	if pm.apply != nil {
-		ctx = pm.apply.Context
+	if pm.profileGeneration != nil {
+		ctx = pm.profileGeneration.Context
 	}
 	if pm.starting != nil || ctx.Err() != nil || len(pm.starts) == 0 {
 		return pm.starting
@@ -251,7 +251,7 @@ func (pm *ProcessManager) finishStart(s *processStart) {
 	}
 	pm.starting = nil
 	delete(pm.starts, s.proc)
-	if !pm.apply.Active() {
+	if !pm.profileGeneration.Active() {
 		return
 	}
 	if pm.lastStart == nil {
@@ -317,21 +317,21 @@ func (pm *ProcessManager) processEvents(ctx context.Context) {
 				glog.V(20).Info("ProcessManager: event forwarder stopped (inbound closed)")
 				return
 			}
-			pm.withApply(ctx, func(ctx context.Context) { pm.dispatchEvent(ctx, ev) })
+			pm.withProfileGeneration(ctx, func(ctx context.Context) { pm.dispatchEvent(ctx, ev) })
 		case stats, ok := <-pm.statsIn:
 			if !ok {
 				pm.statsIn = nil
-				pm.withApply(ctx, func(context.Context) { pm.latestStats = process.EventStats{} })
+				pm.withProfileGeneration(ctx, func(context.Context) { pm.latestStats = process.EventStats{} })
 				continue
 			}
-			pm.withApply(ctx, func(ctx context.Context) {
-				if pm.apply.Accepts(stats.ApplyGeneration) {
+			pm.withProfileGeneration(ctx, func(ctx context.Context) {
+				if pm.profileGeneration.Accepts(stats.ProfileGenerationID) {
 					pm.latestStats = stats
 					pm.reconcileWaiting(ctx)
 				}
 			})
 		case <-reconcileTicker.C:
-			pm.withApply(ctx, func(ctx context.Context) {
+			pm.withProfileGeneration(ctx, func(ctx context.Context) {
 				pm.startTick++
 				pm.reconcileWaiting(ctx)
 			})
@@ -339,12 +339,13 @@ func (pm *ProcessManager) processEvents(ctx context.Context) {
 	}
 }
 
-func (pm *ProcessManager) withApply(ctx context.Context, handle func(context.Context)) {
+// withProfileGeneration uses the current generation's context when one is installed.
+func (pm *ProcessManager) withProfileGeneration(ctx context.Context, handle func(context.Context)) {
 	// Event effects must finish before retirement can touch the graph.
 	pm.eventMu.Lock()
 	defer pm.eventMu.Unlock()
-	if pm.apply != nil {
-		ctx = pm.apply.Context
+	if pm.profileGeneration != nil {
+		ctx = pm.profileGeneration.Context
 	}
 	if ctx.Err() == nil {
 		handle(ctx)
@@ -352,7 +353,7 @@ func (pm *ProcessManager) withApply(ctx context.Context, handle func(context.Con
 }
 
 func (pm *ProcessManager) dispatchEvent(ctx context.Context, ev event.Event) {
-	if !pm.apply.Accepts(ev.ApplyGeneration) {
+	if !pm.profileGeneration.Accepts(ev.ProfileGenerationID) {
 		return
 	}
 	if update, ok := ev.Data.(*event.ProcessUpdate); ok {
@@ -380,15 +381,16 @@ func (pm *ProcessManager) dispatchEvent(ctx context.Context, ev event.Event) {
 	pm.evalActions(ctx, ev)
 }
 
-func (pm *ProcessManager) installApply(apply *event.Apply) {
+// installProfileGeneration publishes the generation of the installed process graph.
+func (pm *ProcessManager) installProfileGeneration(generation *event.ProfileGeneration) {
 	pm.eventMu.Lock()
 	defer pm.eventMu.Unlock()
-	pm.apply = apply
+	pm.profileGeneration = generation
 	pm.latestStats = process.EventStats{}
 }
 
-// retireApply drops queued starts and joins the worker after cancellation closes admission.
-func (pm *ProcessManager) retireApply() {
+// retireProfileGeneration drops queued starts and joins the worker after cancellation closes admission.
+func (pm *ProcessManager) retireProfileGeneration() {
 	pm.eventMu.Lock()
 	s := pm.starting
 	pm.starting, pm.starts, pm.initialStart = nil, nil, nil
@@ -451,13 +453,13 @@ func (pm *ProcessManager) sourceProcessUp(name, cfg string) bool {
 	return found
 }
 
-// readLatestStats reports whether it accepted a queued snapshot for the current apply.
+// readLatestStats reports whether it accepted a queued snapshot for the current generation.
 func (pm *ProcessManager) readLatestStats() bool {
 	// A plugin/process event may be selected while a newer snapshot is already
 	// queued. Use that pushed value rather than evaluating an older cached state.
 	select {
 	case stats, ok := <-pm.statsIn:
-		if ok && pm.apply.Accepts(stats.ApplyGeneration) {
+		if ok && pm.profileGeneration.Accepts(stats.ProfileGenerationID) {
 			pm.latestStats = stats
 			return true
 		} else if !ok {
@@ -568,8 +570,8 @@ func (pm *ProcessManager) findProcess(ev event.Event) process.Process {
 	return nil
 }
 
-func sendProcessStatusEvent(apply *event.Apply, ch chan<- event.Event, source event.EventSource, cfgName string, clockType event.ClockType, iface string, status int64) {
-	apply.Send(ch, event.ProcessStatusEvent(source, cfgName, clockType, iface, status))
+func sendProcessStatusEvent(generation *event.ProfileGeneration, ch chan<- event.Event, source event.EventSource, cfgName string, clockType event.ClockType, iface string, status int64) {
+	generation.Send(ch, event.ProcessStatusEvent(source, cfgName, clockType, iface, status))
 }
 
 // stopAllProcesses stops the graph concurrently and cleans up after all stops finish.
