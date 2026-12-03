@@ -118,6 +118,7 @@ func TestRelockDiscardsInFlightHoldoverEstimate(t *testing.T) {
 	require.NoError(t, err)
 	d := newEstimatorDPLL(t, event.GM, option)
 	d.frequencyStatus = DPLL_LOCKED
+	d.devices = []*nl.DoDeviceGetReply{{ID: 1, ClockID: d.clockId, Type: 1}}
 	stop := d.holdoverStop
 	done := make(chan struct{})
 	go func() {
@@ -125,7 +126,7 @@ func TestRelockDiscardsInFlightHoldoverEstimate(t *testing.T) {
 		d.advanceHoldover(stop, time.Second)
 	}()
 	<-started
-	d.applyStateUpdate([]*nl.DoDeviceGetReply{{ClockID: d.clockId, Type: 1, LockStatus: DPLL_LOCKED}}, nil)
+	d.applyStateUpdate([]*nl.DoDeviceGetReply{{ClockID: d.clockId, Type: 1, LockStatus: DPLL_LOCKED}}, []*nl.PinInfo{{ClockID: d.clockId, ParentDevice: []nl.PinParentDevice{{ParentID: 1, State: nl.PinStateConnected, Direction: nl.PinDirectionInput, PhaseOffset: 3 * nl.DpllPhaseOffsetDivider * 1000}}}})
 	require.Equal(t, event.PTP_LOCKED, d.PTPState())
 	finish()
 	<-done
