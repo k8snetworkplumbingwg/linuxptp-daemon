@@ -119,6 +119,9 @@ func (c *TBC) EndSourceRun(generation uint64) (string, func()) {
 		return "", nil
 	}
 	qlf.resetGeneration()
+	c.pmcWorker.resetFetchedWork()
+	c.pmcPending = nil
+	c.announceToken = nextAnnounceToken()
 	c.evaluateState()
 	return qlf.lastSelectedPort, func() {
 		c.DrainSourceActions()
@@ -148,6 +151,9 @@ func (c *TBC) ConfigureSourceQualification(configuredUpstreamPorts []string, pol
 	if c.sourceActions.done != nil {
 		return 0, fmt.Errorf("source hardware actions still running for %s", c.cfgName)
 	}
+	c.pmcWorker.reset()
+	c.pmcPending = nil
+	c.announceToken = nextAnnounceToken()
 	c.ptpSource = nil
 	if err != nil {
 		return 0, err
@@ -211,6 +217,11 @@ func (c *TBC) ObserveSource(ev event.Event, observation *event.PTPSourceObservat
 	}
 	if observation.ClockID != "" {
 		c.leadingClockData.clockID = observation.ClockID
+	}
+	if !result.Qualified {
+		c.pmcWorker.resetFetchedWork()
+		c.pmcPending = nil
+		c.announceToken = nextAnnounceToken()
 	}
 	inputChanged := !qlf.observed || result.Changed
 	qlf.observed = true
