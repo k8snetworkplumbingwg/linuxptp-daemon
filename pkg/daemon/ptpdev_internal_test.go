@@ -31,14 +31,14 @@ func TestUpdateDeviceAliases(t *testing.T) {
 	devices := []ptpv1.PtpDevice{{Name: "ens1f0"}, {Name: "ens1f1"}, {Name: "ens2f0"}}
 
 	updateDeviceAliases(devices)
-	assert.Equal(t, "ens1fx", devices[0].Alias)
-	assert.Equal(t, "ens1fx", devices[1].Alias)
-	assert.Equal(t, "ens2f0", devices[2].Alias)
+	assert.Equal(t, "ens1fx", devices[0].PHCAlias)
+	assert.Equal(t, "ens1fx", devices[1].PHCAlias)
+	assert.Equal(t, "ens2f0", devices[2].PHCAlias)
 
 	alias.ClearAliases()
 	updateDeviceAliases(devices)
-	assert.Equal(t, "ens1f0", devices[0].Alias)
-	assert.Equal(t, "ens1f1", devices[1].Alias)
+	assert.Equal(t, "ens1f0", devices[0].PHCAlias)
+	assert.Equal(t, "ens1f1", devices[1].PHCAlias)
 }
 
 func Test_reportedClockType(t *testing.T) {
@@ -285,9 +285,9 @@ func Test_runSyncStatusUpdate(t *testing.T) {
 		assert.Equal(t, profileA, got.Status.Devices[0].Profile)
 		assert.Equal(t, profileA, got.Status.Devices[1].Profile)
 		assert.Empty(t, got.Status.Devices[2].Profile)
-		assert.Equal(t, "ens1fx", got.Status.Devices[0].Alias)
-		assert.Equal(t, "ens1fx", got.Status.Devices[1].Alias)
-		assert.Equal(t, "unrelated", got.Status.Devices[2].Alias)
+		assert.Equal(t, "ens1fx", got.Status.Devices[0].PHCAlias)
+		assert.Equal(t, "ens1fx", got.Status.Devices[1].PHCAlias)
+		assert.Equal(t, "unrelated", got.Status.Devices[2].PHCAlias)
 
 		ready := conditionByType(got.Status.Conditions, conditionReady)
 		if assert.NotNil(t, ready) {

@@ -37,7 +37,7 @@ func populateNodePTPDevices(nodePTPDev *ptpv1.NodePtpDevice, hwconfigs *[]ptpv1.
 
 func updateDeviceAliases(devices []ptpv1.PtpDevice) {
 	for i := range devices {
-		devices[i].Alias = alias.GetAlias(devices[i].Name)
+		devices[i].PHCAlias = alias.GetAlias(devices[i].Name)
 	}
 }
 
