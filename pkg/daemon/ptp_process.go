@@ -1025,18 +1025,23 @@ func NewPhc2sysProcess(env ptpProcessEnv) (*ptpProcess, error) {
 	return p, nil
 }
 
-// phc2sysUsesSystemClock recognizes an explicit system-clock source, not a sink.
+// phc2sysUsesSystemClock checks the final -s source, not a sink.
 func phc2sysUsesSystemClock(opts *string) bool {
 	if opts == nil {
 		return false
 	}
+	source := ""
 	options := strings.Fields(*opts)
-	for i := 1; i < len(options); i++ {
-		if options[i-1] == "-s" && options[i] == "CLOCK_REALTIME" {
-			return true
+	for i := 0; i < len(options); i++ {
+		switch {
+		case options[i] == "-s" && i+1 < len(options):
+			i++
+			source = options[i]
+		case strings.HasPrefix(options[i], "-s") && len(options[i]) > 2:
+			source = options[i][2:]
 		}
 	}
-	return false
+	return source == "CLOCK_REALTIME"
 }
 
 // phc2sysOffsetStartCondition gates phc2sys startup. T-BC is always

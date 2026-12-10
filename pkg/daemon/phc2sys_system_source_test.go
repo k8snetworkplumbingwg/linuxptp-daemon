@@ -21,6 +21,17 @@ func TestNewPhc2sysProcessExplicitSystemSource(t *testing.T) {
 		{"automatic PHC source", "-a -r -n 127", true},
 		{"system sink is not system source", "-c CLOCK_REALTIME -w -n 127", true},
 		{"source substring is not system clock", "-s CLOCK_REALTIME_OTHER -c ens4f0 -n 127", true},
+		{"attached system source", "-sCLOCK_REALTIME -c ens4f0 -w", false},
+		{"last separate source is PHC", "-s CLOCK_REALTIME -s ens4f0 -O 0", true},
+		{"last separate source is system clock", "-s ens4f0 -s CLOCK_REALTIME -c ens4f0 -w", false},
+		{"last attached source is PHC", "-sCLOCK_REALTIME -sens4f0 -O 0", true},
+		{"last attached source is system clock", "-sens4f0 -sCLOCK_REALTIME -c ens4f0 -w", false},
+		{"attached PHC overrides separate system source", "-s CLOCK_REALTIME -sens4f0 -O 0", true},
+		{"separate PHC overrides attached system source", "-sCLOCK_REALTIME -s ens4f0 -O 0", true},
+		{"attached system source overrides separate PHC", "-s ens4f0 -sCLOCK_REALTIME -c ens4f0 -w", false},
+		{"separate system source overrides attached PHC", "-sens4f0 -s CLOCK_REALTIME -c ens4f0 -w", false},
+		{"last of three sources is system clock", "-sCLOCK_REALTIME -s ens4f0 -sCLOCK_REALTIME -c ens4f0 -w", false},
+		{"attached source substring is not system clock", "-sCLOCK_REALTIME_OTHER -c ens4f0 -w", true},
 	}
 	for _, clockType := range []event.ClockType{event.GM, event.TBC} {
 		for _, tc := range cases {
@@ -42,5 +53,11 @@ func TestNewPhc2sysProcessExplicitSystemSource(t *testing.T) {
 				require.Equal(t, wantStarts, stub.Starts(), "only system-clock sources may start before PHC synchronization")
 			})
 		}
+	}
+}
+
+func TestPhc2sysUsesSystemClockWithoutSource(t *testing.T) {
+	for _, opts := range []*string{nil, stringPtr(""), stringPtr("-c CLOCK_REALTIME -w"), stringPtr("-s")} {
+		require.False(t, phc2sysUsesSystemClock(opts))
 	}
 }
