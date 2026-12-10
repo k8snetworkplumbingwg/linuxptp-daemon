@@ -1025,11 +1025,33 @@ func NewPhc2sysProcess(env ptpProcessEnv) (*ptpProcess, error) {
 	return p, nil
 }
 
+// phc2sysUsesSystemClock checks the final -s source, not a sink.
+func phc2sysUsesSystemClock(opts *string) bool {
+	if opts == nil {
+		return false
+	}
+	source := ""
+	options := strings.Fields(*opts)
+	for i := 0; i < len(options); i++ {
+		switch {
+		case options[i] == "-s" && i+1 < len(options):
+			i++
+			source = options[i]
+		case strings.HasPrefix(options[i], "-s") && len(options[i]) > 2:
+			source = options[i][2:]
+		}
+	}
+	return source == "CLOCK_REALTIME"
+}
+
 // phc2sysOffsetStartCondition gates phc2sys startup. T-BC is always
 // source-qualification enabled; T-GM has no qualification policy and instead
 // waits for its own ts2phc to lock with sub-second offsets. HA profiles are BC
 // clocks and never get here.
 func phc2sysOffsetStartCondition(env ptpProcessEnv) process.Condition {
+	if env.nodeProfile != nil && phc2sysUsesSystemClock(env.nodeProfile.Phc2sysOpts) {
+		return process.Immediate{}
+	}
 	if _, err := resolveSourceQualificationPolicy(env.nodeProfile); err != nil {
 		glog.Errorf("phc2sys source policy: %v", err)
 		return process.Never{}
