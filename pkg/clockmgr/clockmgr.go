@@ -240,15 +240,43 @@ func (m *ClockManager) ConfigureOSClockFilter(cfg clock.OSClockFilterConfig) {
 
 // AddClock takes ownership of a given Clock.
 func (m *ClockManager) AddClock(clk clock.Clock) error {
-	// Serialize registration with removal, which joins PMC work outside the state lock.
 	m.clockLifecycleMu.Lock()
 	defer m.clockLifecycleMu.Unlock()
-	clk.SetIPC(m.sendIPC)
-	// Clock replacement and the event loop share the registered clock map.
+	m.clockManagementMu.Lock()
+	var retired []<-chan struct{}
+	var retiredSources []*clock.TBC
+	for _, cfg := range clk.ConfigNames() {
+		if previous := m.clocks[cfg]; previous != nil && previous != clk {
+			if owner, ok := previous.(clock.ManagedWorkerOwner); ok {
+				retired = append(retired, owner.StopManagedWorkers())
+				if tbc, isTBC := previous.(*clock.TBC); isTBC {
+					retiredSources = append(retiredSources, tbc)
+				}
+				for name, candidate := range m.clocks {
+					if candidate == previous {
+						delete(m.clocks, name)
+					}
+				}
+			}
+		}
+	}
+	m.clockManagementMu.Unlock()
+	for _, tbc := range retiredSources {
+		tbc.DrainSourceActions()
+	}
+	for _, done := range retired {
+		<-done
+	}
 	m.clockManagementMu.Lock()
 	defer m.clockManagementMu.Unlock()
+	clk.SetIPC(m.sendIPC)
 	generation := m.profileGeneration
 	clk.SetEventLoopbackFunc(func(ev event.Event) { generation.Send(m.events, ev) })
+	if source, ok := clk.(clock.ManagedEventSource); ok {
+		source.SetManagedEventSink(func(ctx context.Context, ev event.Event) error {
+			return m.sendManagedEvent(ctx, generation, ev)
+		})
+	}
 	clk.SetOsClock(&m.osClock)
 	// Register the clock under every config name its events may arrive under. For a
 	// ptp4l-based clock this includes the ts2phc alias; for a composite HA clock it
@@ -327,6 +355,7 @@ func (m *ClockManager) RemoveAllClocks() {
 			oldClocks = append(oldClocks, tbc)
 		}
 	}
+	done := m.cancelManagedWorkers()
 	m.osClock.Reset()
 
 	for cfgName := range m.clocks {
@@ -341,10 +370,53 @@ func (m *ClockManager) RemoveAllClocks() {
 	m.clockManagementMu.Unlock()
 	for _, tbc := range oldClocks {
 		tbc.DrainSourceActions()
-		tbc.WaitPMC()
+	}
+	for _, stopped := range done {
+		<-stopped
 	}
 
 	debug.ClearState()
+}
+
+func (m *ClockManager) cancelManagedWorkers() []<-chan struct{} {
+	var done []<-chan struct{}
+	seen := make(map[clock.Clock]bool)
+	for _, clk := range m.clocks {
+		if owner, ok := clk.(clock.ManagedWorkerOwner); ok && !seen[clk] {
+			seen[clk] = true
+			done = append(done, owner.StopManagedWorkers())
+		}
+	}
+	return done
+}
+
+func (m *ClockManager) stopManagedWorkers() {
+	m.clockLifecycleMu.Lock()
+	defer m.clockLifecycleMu.Unlock()
+	m.clockManagementMu.Lock()
+	done := m.cancelManagedWorkers()
+	m.clockManagementMu.Unlock()
+	for _, stopped := range done {
+		<-stopped
+	}
+}
+
+func (m *ClockManager) sendManagedEvent(ctx context.Context, generation *event.ProfileGeneration, ev event.Event) error {
+	if !generation.Active() {
+		return context.Canceled
+	}
+	var retired <-chan struct{}
+	if generation != nil {
+		retired = generation.Context.Done()
+	}
+	select {
+	case m.events <- generation.Stamp(ev):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-retired:
+		return context.Canceled
+	}
 }
 
 // GetClock returns the Clock registered for the given config name, or nil.
@@ -452,6 +524,7 @@ func (m *ClockManager) hasHAClock() bool {
 
 // ProcessEvents loops until
 func (m *ClockManager) ProcessEvents(ctx context.Context) {
+	defer m.stopManagedWorkers()
 	glog.Info("starting state monitoring...")
 	for {
 		select {
