@@ -120,8 +120,12 @@ func (w *statusSyncWriter) Update(_ context.Context, obj client.Object, _ ...cli
 
 func TestSyncHardwareConfigStatuses(t *testing.T) {
 	config := createTestHardwareConfig("test-config", "test-profile", "profile-a")
-	config.Status.MatchedNodes = []ptpv2alpha1.MatchedNode{{NodeName: "node-a", PtpProfile: "profile-a"}}
-	config.Status.Sources = []ptpv2alpha1.SourceStatus{{Name: "PTP"}}
+	config.Status.MatchedNodes = []ptpv2alpha1.MatchedNode{
+		{NodeName: "node-a", PtpProfile: "profile-a", Sources: []ptpv2alpha1.SourceStatus{{Name: "OTHER"}}},
+		{NodeName: "node-b", PtpProfile: "profile-b", Sources: []ptpv2alpha1.SourceStatus{{Name: "OTHER"}}},
+	}
+	config.Status.Sources = []ptpv2alpha1.SourceStatus{{Name: "LEGACY"}}
+	nodeBStatus := *config.Status.MatchedNodes[1].DeepCopy()
 
 	applied := *config.DeepCopy()
 	applied.Status.Sources = []ptpv2alpha1.SourceStatus{
@@ -131,7 +135,8 @@ func TestSyncHardwareConfigStatuses(t *testing.T) {
 
 	kubeClient := &statusSyncClient{config: &config, writer: &statusSyncWriter{config: &config}}
 	reconciler := &HardwareConfigReconciler{
-		Client: kubeClient,
+		Client:   kubeClient,
+		NodeName: "node-a",
 		HardwareConfigHandler: &MockHardwareConfigHandler{
 			CurrentHardwareConfigs: []ptpv2alpha1.HardwareConfig{applied},
 		},
@@ -142,12 +147,41 @@ func TestSyncHardwareConfigStatuses(t *testing.T) {
 
 	updated := &ptpv2alpha1.HardwareConfig{}
 	assert.NoError(t, kubeClient.Get(context.Background(), client.ObjectKeyFromObject(&config), updated))
-	assert.Equal(t, applied.Status.Sources, updated.Status.Sources)
-	assert.Equal(t, config.Status.MatchedNodes, updated.Status.MatchedNodes, "unrelated status fields should be preserved")
+	assert.Nil(t, updated.Status.Sources, "deprecated non-host-specific status should be cleared")
+	assert.Equal(t, []ptpv2alpha1.SourceStatus{
+		{Name: "OTHER"},
+		{Name: "PTP"},
+		{Name: "GNSS", Gnss: &ptpv2alpha1.GNSSStatus{TTYDevice: "/dev/ttyS2"}},
+	}, updated.Status.MatchedNodes[0].Sources, "other source statuses for this node should be preserved")
+	assert.Equal(t, nodeBStatus, updated.Status.MatchedNodes[1], "other nodes' status should be preserved")
+}
+
+func TestSyncHardwareConfigStatusesCreatesMatchedNodeWhenSourcesAreEmpty(t *testing.T) {
+	config := createTestHardwareConfig("test-config", "test-profile", "profile-a")
+	applied := *config.DeepCopy()
+
+	kubeClient := &statusSyncClient{config: &config, writer: &statusSyncWriter{config: &config}}
+	reconciler := &HardwareConfigReconciler{
+		Client:   kubeClient,
+		NodeName: "node-a",
+		HardwareConfigHandler: &MockHardwareConfigHandler{
+			CurrentHardwareConfigs: []ptpv2alpha1.HardwareConfig{applied},
+		},
+	}
+
+	assert.NoError(t, reconciler.syncHardwareConfigStatuses(context.Background(), []ptpv2alpha1.HardwareConfig{config}))
+	assert.Equal(t, []ptpv2alpha1.MatchedNode{{
+		NodeName:   "node-a",
+		PtpProfile: "profile-a",
+	}}, config.Status.MatchedNodes, "new node entry should be persisted even when source statuses are empty")
 }
 
 func TestSyncHardwareConfigStatusesWhenApplicableStatusAliasesDaemonStatus(t *testing.T) {
 	apiConfig := createTestHardwareConfig("test-config", "test-profile", "profile-a")
+	apiConfig.Status.MatchedNodes = []ptpv2alpha1.MatchedNode{{
+		NodeName:   "node-a",
+		PtpProfile: "profile-a",
+	}}
 	apiConfig.Status.Sources = []ptpv2alpha1.SourceStatus{{
 		Name: "GNSS",
 		Gnss: &ptpv2alpha1.GNSSStatus{TTYDevice: "/dev/ttyS2"},
@@ -166,14 +200,16 @@ func TestSyncHardwareConfigStatusesWhenApplicableStatusAliasesDaemonStatus(t *te
 
 	kubeClient := &statusSyncClient{config: &storedConfig, writer: &statusSyncWriter{config: &storedConfig}}
 	reconciler := &HardwareConfigReconciler{
-		Client: kubeClient,
+		Client:   kubeClient,
+		NodeName: "node-a",
 		HardwareConfigHandler: &MockHardwareConfigHandler{
 			CurrentHardwareConfigs: []ptpv2alpha1.HardwareConfig{managerConfig},
 		},
 	}
 
 	assert.NoError(t, reconciler.syncHardwareConfigStatuses(context.Background(), []ptpv2alpha1.HardwareConfig{applicableConfig}))
-	assert.Equal(t, "Matched GNSS tty exposed by USB device 1546:01a9", storedConfig.Status.Sources[0].Gnss.MatchResult)
+	assert.Equal(t, "Matched GNSS tty exposed by USB device 1546:01a9", storedConfig.Status.MatchedNodes[0].Sources[0].Gnss.MatchResult)
+	assert.Nil(t, storedConfig.Status.Sources, "deprecated global status should be cleared after migration")
 }
 
 func TestCalculateNodeHardwareConfigs(t *testing.T) {

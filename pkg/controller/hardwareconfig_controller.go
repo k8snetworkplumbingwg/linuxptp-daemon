@@ -260,8 +260,29 @@ func formatSourceStatusesForLog(sources []ptpv2alpha1.SourceStatus) string {
 	return "[" + strings.Join(parts, ", ") + "]"
 }
 
+// mergeSourceStatuses applies updates by source name while retaining statuses
+// for sources not managed by this daemon.
+func mergeSourceStatuses(existing, updates []ptpv2alpha1.SourceStatus) []ptpv2alpha1.SourceStatus {
+	merged := append([]ptpv2alpha1.SourceStatus(nil), existing...)
+	for _, update := range updates {
+		index := -1
+		for i := range merged {
+			if merged[i].Name == update.Name {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
+			merged = append(merged, update)
+		} else {
+			merged[index] = update
+		}
+	}
+	return merged
+}
+
 // syncHardwareConfigStatuses copies source initialization status from the daemon
-// into the HardwareConfig status subresource.
+// into this node's MatchedNode entry in the HardwareConfig status subresource.
 func (r *HardwareConfigReconciler) syncHardwareConfigStatuses(ctx context.Context, applicableConfigs []ptpv2alpha1.HardwareConfig) error {
 	if r.HardwareConfigHandler == nil || len(applicableConfigs) == 0 {
 		return nil
@@ -278,33 +299,61 @@ func (r *HardwareConfigReconciler) syncHardwareConfigStatuses(ctx context.Contex
 			glog.Warningf("Cannot sync source status for HardwareConfig %q: daemon manager has no matching config", applicable.Name)
 			continue
 		}
+		if r.NodeName == "" {
+			glog.Warningf("Cannot sync source status for HardwareConfig %q: reconciler has no node name", applicable.Name)
+			continue
+		}
 
 		// Do not compare against applicable.Status.Sources here. The daemon
 		// manager may have been given a shallow copy of applicable and mutated
-		// its nested status slice while recording a GNSS match. Read the latest
-		// API object to compare against authoritative persisted status instead.
+		// its status while recording a GNSS match. Read the latest API object
+		// before updating this node's host-specific status.
 		latest := &ptpv2alpha1.HardwareConfig{}
 		key := client.ObjectKeyFromObject(&applicable)
 		if err := r.Get(ctx, key, latest); err != nil {
 			return fmt.Errorf("get HardwareConfig %s for status update: %w", key.Name, err)
 		}
-		if reflect.DeepEqual(latest.Status.Sources, current.Status.Sources) {
-			for _, source := range current.Status.Sources {
+
+		matchedNodeIndex := -1
+		matchedNodeCreated := false
+		for i := range latest.Status.MatchedNodes {
+			if latest.Status.MatchedNodes[i].NodeName == r.NodeName {
+				matchedNodeIndex = i
+				break
+			}
+		}
+		if matchedNodeIndex < 0 {
+			latest.Status.MatchedNodes = append(latest.Status.MatchedNodes, ptpv2alpha1.MatchedNode{
+				NodeName:   r.NodeName,
+				PtpProfile: applicable.Spec.RelatedPtpProfileName,
+			})
+			matchedNodeIndex = len(latest.Status.MatchedNodes) - 1
+			matchedNodeCreated = true
+		}
+
+		apiSources := latest.Status.MatchedNodes[matchedNodeIndex].Sources
+		daemonSources := current.Status.Sources
+		updatedSources := mergeSourceStatuses(apiSources, daemonSources)
+		if !matchedNodeCreated && reflect.DeepEqual(apiSources, updatedSources) && len(latest.Status.Sources) == 0 {
+			for _, source := range daemonSources {
 				if source.Gnss != nil && source.Gnss.TTYDevice != "" && source.Gnss.MatchResult == "" {
 					glog.Warningf("HardwareConfig %q GNSS source %q has a TTY but no matchResult in API and daemon status", key.Name, source.Name)
 				}
 			}
-			glog.V(2).Infof("HardwareConfig %q source status already matches daemon manager: %s", key.Name, formatSourceStatusesForLog(current.Status.Sources))
+			glog.V(2).Infof("HardwareConfig %q source status for node %q already matches daemon manager: %s", key.Name, r.NodeName, formatSourceStatusesForLog(daemonSources))
 			continue
 		}
-		glog.Infof("HardwareConfig %q source status differs: API=%s daemon=%s", key.Name, formatSourceStatusesForLog(latest.Status.Sources), formatSourceStatusesForLog(current.Status.Sources))
 
-		latest.Status.Sources = current.Status.Sources
-		glog.Infof("Writing daemon source status to HardwareConfig %q: %s", key.Name, formatSourceStatusesForLog(current.Status.Sources))
+		glog.Infof("HardwareConfig %q source status for node %q differs: API=%s daemon=%s", key.Name, r.NodeName, formatSourceStatusesForLog(apiSources), formatSourceStatusesForLog(daemonSources))
+		latest.Status.MatchedNodes[matchedNodeIndex].Sources = updatedSources
+		// Sources is the deprecated non-host-specific status field. Clear it
+		// after moving its data to the node-specific MatchedNode entry.
+		latest.Status.Sources = nil
+		glog.Infof("Writing daemon source status for node %q to HardwareConfig %q: %s", r.NodeName, key.Name, formatSourceStatusesForLog(updatedSources))
 		if err := r.Status().Update(ctx, latest); err != nil {
 			return fmt.Errorf("update HardwareConfig %s source status: %w", key.Name, err)
 		}
-		glog.Infof("Updated source status for HardwareConfig %s: %+v", key.Name, current.Status.Sources)
+		glog.Infof("Updated source status for HardwareConfig %s node %s: %+v", key.Name, r.NodeName, updatedSources)
 	}
 	return nil
 }
