@@ -12,7 +12,7 @@ require (
 	github.com/google/goexpect v0.0.0-20210430020637-ab937bf7fd6f
 	github.com/google/uuid v1.6.0
 	github.com/jaypipes/ghw v0.12.0
-	github.com/k8snetworkplumbingwg/ptp-operator v0.0.0-20261020135448-b50437799d8f
+	github.com/k8snetworkplumbingwg/ptp-operator v0.0.0-20261216220100-84014f7bd07d
 	github.com/mdlayher/genetlink v1.3.2
 	github.com/mdlayher/netlink v1.8.0
 	github.com/openshift/api v0.0.1
