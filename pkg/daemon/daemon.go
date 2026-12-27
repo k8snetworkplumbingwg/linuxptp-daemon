@@ -1464,6 +1464,15 @@ func hardwareConfigInterfaceForTs2Phc(ts2phcIface config.Iface, hardwareConfigIf
 	return config.Iface{}, false
 }
 
+func oscillatorHoldoverModel(oscillator hardwareconfig.OscillatorInfo, clockID, maxOffsetNS, timeoutSeconds uint64) (dpll.HoldoverModel, error) {
+	var agingPPBPerDay float64
+	hasEightHourOscillator := oscillator.ClockID == clockID && oscillator.NominalHoldover == 8*time.Hour
+	if hasEightHourOscillator {
+		agingPPBPerDay = 0.3
+	}
+	return dpll.GetHoldoverModel(maxOffsetNS, timeoutSeconds, agingPPBPerDay)
+}
+
 func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.ClockType, dprocess *ptpProcess) ([]process.Process, error) {
 	// TODO: Try to inject DPLL processes via plugin ?
 	var localMaxHoldoverOffSet uint64 = dpll.LocalMaxHoldoverOffSet
@@ -1475,6 +1484,10 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 
 	hardwareConfigInUse := nodeProfile.Name != nil && dn.hardwareConfigManager != nil &&
 		dn.hardwareConfigManager.ReadyHardwareConfigForProfile(*nodeProfile.Name)
+	var oscillator hardwareconfig.OscillatorInfo
+	if hardwareConfigInUse {
+		oscillator = dn.hardwareConfigManager.GetOscillatorInfo()
+	}
 	sInSyncConditionTh, found1 := nodeProfile.PtpSettings["inSyncConditionThreshold"]
 	if found1 {
 		inSyncConditionTh, err = strconv.ParseUint(sInSyncConditionTh, 0, 64)
@@ -1634,6 +1647,17 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 				glog.Infof("Resetting holdover parameters for %s (FlagOnlyPhaseStatus): not applicable for hardware-slaved DPLLs", iface.Name)
 			}
 
+			var holdoverOption dpll.Option
+			if deviceLocalHoldoverTimeout > 0 && flags&dpll.FlagNoPhaseOffset == 0 && iface.Source != event.PPS {
+				model, holdoverErr := oscillatorHoldoverModel(oscillator, clockID, deviceLocalMaxHoldoverOffSet, deviceLocalHoldoverTimeout)
+				if holdoverErr == nil {
+					holdoverOption, holdoverErr = dpll.WithHoldoverModel(model)
+				}
+				if holdoverErr != nil {
+					return nil, fmt.Errorf("holdover model for %s: %w", iface.Name, holdoverErr)
+				}
+			}
+
 			eventSource = []event.EventSource{iface.Source}
 			// pass array of ifaces which has source + clockId -
 			// here we have multiple dpll objects identified by clock id
@@ -1644,7 +1668,7 @@ func (dn *Daemon) setupDPLL(nodeProfile *ptpv1.PtpProfile, clockType event.Clock
 				deviceMaxInSpecOffset, iface.Name, eventSource, dpll.NONE, dn.GetPhaseOffsetPinFilter(nodeProfile),
 				// Used only in T-BC in-sync condition:
 				inSyncConditionTh, inSyncConditionTimes, flags,
-				processCfg, nodeProfile, dpll.WithRestartCallback(func() {
+				processCfg, nodeProfile, holdoverOption, dpll.WithRestartCallback(func() {
 					processRestartCounter(event.DpllProcessName, processCfg.ConfigName).Inc()
 				}))
 			glog.Infof("depending on %s", dpllDaemon.DependsOn())

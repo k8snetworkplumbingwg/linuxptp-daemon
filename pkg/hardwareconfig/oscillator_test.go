@@ -37,8 +37,8 @@ printf '%s\n' "$dump"
 	// The module EEPROM has a field header before the model at offset 0x9c.
 	moduleDump := testEEPROMDump(0x9b, "\xe0"+model8h+"     \x01\x54\x02\xe0")
 	moduleDump = strings.Replace(moduleDump, "00: 00", "00: XX", 1)
-	want4h := OscillatorInfo{Model: model4h, NominalHoldover: 4 * time.Hour}
-	want8h := OscillatorInfo{Model: model8h, NominalHoldover: 8 * time.Hour}
+	want4h := OscillatorInfo{Model: model4h, NominalHoldover: 4 * time.Hour, ClockID: 1}
+	want8h := OscillatorInfo{Model: model8h, NominalHoldover: 8 * time.Hour, ClockID: 1}
 
 	for _, tc := range []struct {
 		name      string
@@ -71,7 +71,7 @@ printf '%s\n' "$dump"
 		},
 		{
 			name: "unknown rating", hwDef: HwDefDellXR8720t, module: testModuleZl3073x,
-			dump54: testEEPROMDump(0x05, unknownRating), wantReads: "0x54", want: OscillatorInfo{Model: unknownRating},
+			dump54: testEEPROMDump(0x05, unknownRating), wantReads: "0x54", want: OscillatorInfo{Model: unknownRating, ClockID: 1},
 		},
 		{name: "read failed", hwDef: HwDefHPEEL140Gen12, module: testModuleZl3073x, wantReads: bothAddresses},
 		{name: "other DPLL module", hwDef: HwDefDellXR8720t, module: testModuleIce, dump54: dump4h},

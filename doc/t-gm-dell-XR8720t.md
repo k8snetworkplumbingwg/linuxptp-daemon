@@ -218,6 +218,9 @@ spec:
 
 ### HardwareConfig
 
+See [holdover limits for 4-hour and 8-hour oscillators](t-bc.md#holdover-limits-for-4-hour-and-8-hour-oscillators)
+for how the offset thresholds and timeout affect T-GM holdover.
+
 ```yaml
 apiVersion: ptp.openshift.io/v2alpha1
 kind: HardwareConfig
@@ -236,7 +239,7 @@ spec:
             holdoverParameters:
               maxInSpecOffset: 100
               localMaxHoldoverOffset: 100
-              # This is a 4hr holdover.  Set to 28800 for 8hr
+              # In-spec timeout in seconds; 28800 seconds is eight hours.
               localHoldoverTimeout: 14400
         - name: cf1
           hardwareSpecificDefinitions: intel/e830

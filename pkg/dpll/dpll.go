@@ -479,14 +479,10 @@ func NewDpll(clockId uint64, localMaxHoldoverOffSet, localHoldoverTimeout, maxIn
 ) *DpllConfig {
 	glog.Infof("Calling NewDpll with clockId %x, localMaxHoldoverOffSet=%d, localHoldoverTimeout=%d, maxInSpecOffset=%d, iface=%s, phase offset pin filter=%v", clockId, localMaxHoldoverOffSet, localHoldoverTimeout, maxInSpecOffset, iface, phaseOffsetPinFilter)
 	d := &DpllConfig{
-		clockId:                clockId,
-		LocalMaxHoldoverOffSet: localMaxHoldoverOffSet,
-		LocalHoldoverTimeout:   localHoldoverTimeout,
-		MaxInSpecOffset:        maxInSpecOffset,
-		slope: func() float64 {
-			return float64(localMaxHoldoverOffSet) / float64(localHoldoverTimeout)
-		}(),
-		timer:                    0,
+		clockId:                  clockId,
+		LocalMaxHoldoverOffSet:   localMaxHoldoverOffSet,
+		LocalHoldoverTimeout:     localHoldoverTimeout,
+		MaxInSpecOffset:          maxInSpecOffset,
 		state:                    event.PTP_FREERUN,
 		iface:                    iface,
 		closing:                  false,
@@ -509,17 +505,18 @@ func NewDpll(clockId uint64, localMaxHoldoverOffSet, localHoldoverTimeout, maxIn
 			option(d)
 		}
 	}
+	linearModel := defaultHoldoverModel(d.LocalMaxHoldoverOffSet, d.LocalHoldoverTimeout)
 	if d.holdoverModel == nil {
-		d.holdoverModel = defaultHoldoverModel(d.LocalMaxHoldoverOffSet, d.LocalHoldoverTimeout)
+		d.holdoverModel = linearModel
 	}
+	d.slope = linearModel.slope
+	d.timer = linearModel.inSpecTimer(d.MaxInSpecOffset)
 
 	if d.flags != 0 {
 		flagStrings := d.flagsToStrings()
 		glog.Warningf("Partial monitoring detected for %s clockId %#x: %v", iface, clockId, flagStrings)
 	}
 
-	// time to reach maxnInSpecOffset
-	d.timer = int64(math.Round(float64(d.MaxInSpecOffset) / d.slope))
 	glog.Infof("slope %f ns/s, in spec offset %d ns, in spec timer %d /sec Max timer %d /s",
 		d.slope, d.MaxInSpecOffset, d.timer, d.LocalHoldoverTimeout)
 	if d.apiType != MOCK { // use mock type unit test DPLL
@@ -832,13 +829,16 @@ func (d *DpllConfig) stateDecision() {
 		d.phaseOffset = FaultyPhaseOffset
 
 	case DPLL_HOLDOVER:
+		tgmHoldover := d.tgmHoldover()
+		_, usesOscillatorModel := d.holdoverModel.(oscillatorHoldoverModel)
 		switch {
 		case !d.hasLeadingSource():
 			d.state = event.PTP_FREERUN
 			d.phaseOffset = FaultyPhaseOffset
 			glog.Infof("non-leading DPLL %s is in holdover, reporting FREERUN", d.iface)
-		case (!d.inSpec && (!d.tgmHoldover() || d.state != event.PTP_HOLDOVER)) ||
-			(d.tgmHoldover() && d.LocalHoldoverTimeout == 0) ||
+		case (!d.inSpec && (!tgmHoldover || d.state != event.PTP_HOLDOVER)) ||
+			(tgmHoldover && d.LocalHoldoverTimeout == 0) ||
+			(usesOscillatorModel && oscillatorHoldoverT0 > d.LocalMaxHoldoverOffSet) ||
 			(d.hasPTPAsSource() && math.Abs(float64(d.phaseOffset)) > float64(d.LocalMaxHoldoverOffSet)):
 			glog.Infof("leading DPLL %s holdover out of spec (inSpec=%v, offset=%d, max=%d), state is FREERUN",
 				d.iface, d.inSpec, d.phaseOffset, d.LocalMaxHoldoverOffSet)
@@ -850,12 +850,20 @@ func (d *DpllConfig) stateDecision() {
 			d.holdoverStop = stop
 			d.state = event.PTP_HOLDOVER
 			d.holdoverEstimate = d.phaseOffset
+			if usesOscillatorModel {
+				d.holdoverEstimate = oscillatorHoldoverT0
+				d.inSpec = d.inSpec && oscillatorHoldoverT0 <= d.MaxInSpecOffset
+			}
 			glog.Infof("starting holdover (%s)", d.iface)
 			d.workers.Go(func() { d.holdover(stop) })
 		}
-		if d.tgmHoldover() && d.state == event.PTP_HOLDOVER {
-			d.sourceLost = true
-			d.phaseOffset = d.holdoverEstimate
+		if d.state == event.PTP_HOLDOVER {
+			if tgmHoldover {
+				d.sourceLost = true
+			}
+			if tgmHoldover || usesOscillatorModel {
+				d.phaseOffset = d.holdoverEstimate
+			}
 		}
 
 	case DPLL_LOCKED_HO_ACQ, DPLL_LOCKED:
@@ -1041,13 +1049,13 @@ func (d *DpllConfig) advanceHoldover(stop <-chan struct{}, elapsed time.Duration
 		return true
 	}
 	d.phaseOffset = offset
+	d.holdoverEstimate = offset
 	glog.Infof("(%s) time since holdover start %f, offset %d nanosecond", d.iface, elapsed.Seconds(), d.phaseOffset)
 	if d.tgmHoldover() {
 		if uint64(offset) > d.LocalMaxHoldoverOffSet {
 			d.expireHoldover()
 			return true
 		}
-		d.holdoverEstimate = offset
 		d.inSpec = d.inSpec && uint64(offset) <= d.MaxInSpecOffset && elapsed.Seconds() <= float64(d.LocalHoldoverTimeout)
 		d.state = event.PTP_HOLDOVER
 	} else if d.hasGNSSAsSource() {
@@ -1135,8 +1143,7 @@ func CalculateTimer(nodeProfile *ptpv1.PtpProfile) (int64, int64, int64, int64, 
 			maxInSpecOffset = i
 		}
 	}
-	slope := float64(localMaxHoldoverOffSet) / float64(localHoldoverTimeout)
-	inSpecTimer := int64(math.Round(float64(maxInSpecOffset) / slope))
+	inSpecTimer := defaultHoldoverModel(localMaxHoldoverOffSet, localHoldoverTimeout).inSpecTimer(maxInSpecOffset)
 	return int64(maxInSpecOffset), int64(localMaxHoldoverOffSet), int64(localHoldoverTimeout), inSpecTimer, false
 }
 

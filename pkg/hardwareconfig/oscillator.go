@@ -19,6 +19,7 @@ import (
 type OscillatorInfo struct {
 	Model           string
 	NominalHoldover time.Duration // Zero for an unrecognized rating.
+	ClockID         uint64        // DPLL associated with the detected oscillator.
 }
 
 const (
@@ -45,7 +46,8 @@ func discoverOscillator(configs []enrichedHardwareConfig, pinCache *PinCache, dr
 	if len(configs) == 0 {
 		return OscillatorInfo{}
 	}
-	if _, found := pinCache.zl3073xClockID(); !found {
+	clockID, found := pinCache.zl3073xClockID()
+	if !found {
 		return OscillatorInfo{}
 	}
 	info, err := readOscillator(driverDir)
@@ -53,6 +55,7 @@ func discoverOscillator(configs []enrichedHardwareConfig, pinCache *PinCache, dr
 		glog.Warningf("Could not read GNR-D oscillator: %v", err)
 		return OscillatorInfo{}
 	}
+	info.ClockID = clockID
 	glog.Infof("Detected GNR-D oscillator model %s", info.Model)
 	return info
 }

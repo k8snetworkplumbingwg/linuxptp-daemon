@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"testing"
+	"time"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/config"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/dpll"
@@ -154,4 +155,35 @@ func TestSetupDPLLDoesNotReusePreviousClockID(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, dpllProcesses, 1, "the follower without a clock ID must not inherit the leader's ID")
 	require.Equal(t, "leader", dpllProcesses[0].(*dpll.DpllConfig).IFace())
+}
+
+func TestOscillatorHoldoverModelSelection(t *testing.T) {
+	const clockID = 1
+	const fourHours = 4 * 60 * 60
+	eightHourModule := hardwareconfig.OscillatorInfo{ClockID: clockID, NominalHoldover: 8 * time.Hour}
+	fourHourModule := hardwareconfig.OscillatorInfo{ClockID: clockID, NominalHoldover: 4 * time.Hour}
+	for _, sample := range []struct {
+		name       string
+		oscillator hardwareconfig.OscillatorInfo
+		clockID    uint64
+		maxOffset  uint64
+		timeout    uint64
+		wantOffset int64 // after four hours
+	}{
+		{name: "WPC default", clockID: clockID, maxOffset: 1500, timeout: fourHours, wantOffset: 1510},
+		{name: "four-hour module", oscillator: fourHourModule, clockID: clockID, maxOffset: 1500, timeout: fourHours, wantOffset: 1510},
+		{name: "custom linear limits", oscillator: fourHourModule, clockID: clockID, maxOffset: 400, timeout: fourHours / 2, wantOffset: 810},
+		{name: "detected eight-hour module", oscillator: eightHourModule, clockID: clockID, maxOffset: 1500, timeout: fourHours, wantOffset: 395},
+		{name: "module on a different DPLL", oscillator: eightHourModule, clockID: 2, maxOffset: 1500, timeout: fourHours, wantOffset: 1510},
+		{name: "long timeout without detection", clockID: clockID, maxOffset: 1500, timeout: 2 * fourHours, wantOffset: 760},
+		{name: "long timeout with four-hour module", oscillator: fourHourModule, clockID: clockID, maxOffset: 1500, timeout: 2 * fourHours, wantOffset: 760},
+	} {
+		t.Run(sample.name, func(t *testing.T) {
+			model, err := oscillatorHoldoverModel(sample.oscillator, sample.clockID, sample.maxOffset, sample.timeout)
+			require.NoError(t, err)
+			offset, err := model.Estimate(4 * time.Hour)
+			require.NoError(t, err)
+			require.Equal(t, sample.wantOffset, offset)
+		})
+	}
 }

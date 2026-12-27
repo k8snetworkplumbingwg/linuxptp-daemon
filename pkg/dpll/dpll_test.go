@@ -344,14 +344,24 @@ func TestSlopeAndTimer(t *testing.T) {
 			expectedSlope:          6000 / 100, // 60ns rate of change
 			expectedTimeout:        2,          // 100/60 = 2 sec (maxInSpecOffset /slope)
 		},
+		{localMaxHoldoverOffSet: 6000, maxInSpecOffset: 100}, // Zero timeout disables holdover.
+		{localHoldoverTimeout: 100, maxInSpecOffset: 100},    // Zero slope has no in-spec timer.
 	}
 	for _, tt := range testCase {
+		profile := &ptpv1.PtpProfile{PtpSettings: map[string]string{
+			dpll.LocalMaxHoldoverOffSetStr: strconv.FormatUint(tt.localMaxHoldoverOffSet, 10),
+			dpll.LocalHoldoverTimeoutStr:   strconv.FormatUint(tt.localHoldoverTimeout, 10),
+			dpll.MaxInSpecOffsetStr:        strconv.FormatUint(tt.maxInSpecOffset, 10),
+		}}
 		d := dpll.NewDpll(100, tt.localMaxHoldoverOffSet, tt.localHoldoverTimeout, tt.maxInSpecOffset,
-			"test", []event.EventSource{}, dpll.MOCK, map[string]map[string]string{}, 0, 0, 0, config.ProcessConfig{}, &ptpv1.PtpProfile{})
+			"test", []event.EventSource{}, dpll.MOCK, map[string]map[string]string{}, 0, 0, 0, config.ProcessConfig{}, profile)
 		assert.Equal(t, tt.localMaxHoldoverOffSet, d.LocalMaxHoldoverOffSet, "localMaxHoldover offset")
 		assert.Equal(t, tt.localHoldoverTimeout, d.LocalHoldoverTimeout, "Local holdover timeout")
 		assert.Equal(t, tt.maxInSpecOffset, d.MaxInSpecOffset, "Max In Spec Offset")
 		assert.Equal(t, tt.expectedTimeout, d.Timer(), "Timer in secs")
 		assert.Equal(t, tt.expectedSlope, d.Slope(), "Slope")
+		_, _, timeout, inSpecTimer, _ := dpll.CalculateTimer(profile)
+		assert.Equal(t, int64(tt.localHoldoverTimeout), timeout, "ts2phc holdover timeout")
+		assert.Equal(t, tt.expectedTimeout, inSpecTimer, "ts2phc in-spec timer")
 	}
 }
