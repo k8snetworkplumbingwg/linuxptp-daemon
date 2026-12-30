@@ -52,7 +52,7 @@ func ResetLeadingInterfaceResolver() {
 	leadingInterfaceResolver = &realLeadingInterfaceResolver{}
 }
 
-// extractUpstreamPortsFromPtpProfile extracts upstream ports (interfaces with masterOnly=0) from a PTP profile.
+// extractUpstreamPortsFromPtpProfile extracts upstream ports (interfaces with masterOnly=0 or serverOnly=0) from a PTP profile.
 // These are the PTP time receiver interfaces used for event detection.
 func extractUpstreamPortsFromPtpProfile(ptpProfile *ptpv1.PtpProfile) []string {
 	if ptpProfile == nil || ptpProfile.Ptp4lConf == nil {
@@ -80,10 +80,10 @@ func extractUpstreamPortsFromPtpProfile(ptpProfile *ptpv1.PtpProfile) []string {
 			continue
 		}
 
-		// Check for masterOnly=0 in current section
+		// Check for masterOnly=0 or serverOnly=0 in current section
 		if currentSection != "" {
 			parts := strings.Fields(line)
-			if len(parts) >= 2 && parts[0] == "masterOnly" && parts[1] == "0" {
+			if len(parts) >= 2 && (parts[0] == "masterOnly" || parts[0] == "serverOnly") && parts[1] == "0" {
 				upstreamPorts = append(upstreamPorts, currentSection)
 			}
 		}

@@ -45,6 +45,12 @@ type PtpDevice struct {
 	// +optional
 	Name string `json:"name,omitempty"`
 
+	// PHCAlias identifies the PTP hardware clock (PHC) associated with this device.
+	// Ports that share a PHC can have the same alias.
+	// The daemon uses the interface name when no alias is available.
+	// +optional
+	PHCAlias string `json:"phcAlias,omitempty"`
+
 	// Profile is the PTP profile associated with the device.
 	// This profile defines the PTP configuration settings for the device.
 	// +optional
@@ -246,6 +252,10 @@ type NodePtpDeviceStatus struct {
 	// This includes the base board manufacturer, product name, version, and serial number.
 	// +optional
 	BaseBoardInfo *BaseBoardInfo `json:"baseBoardInfo,omitempty"`
+
+	// OscillatorModel is the oscillator module part number detected by linuxptp-daemon.
+	// +optional
+	OscillatorModel string `json:"oscillatorModel,omitempty"`
 
 	// Sync contains the current PTP synchronization snapshot for this node.
 	// Updated by the linuxptp-daemon on state transitions and periodic heartbeats.

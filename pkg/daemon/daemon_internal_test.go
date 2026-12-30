@@ -1410,6 +1410,13 @@ func TestPtp4lConf_PopulatePtp4lConf_ClockTypeWithCliArgs(t *testing.T) {
 			description:       "masterOnly config should result in GM",
 		},
 		{
+			name:              "GM with serverOnly 0 in global config",
+			config:            "[global]\nserverOnly 0\n",
+			cliArgs:           nil,
+			expectedClockType: event.GM,
+			description:       "serverOnly in global should match masterOnly behavior",
+		},
+		{
 			name:              "OC with -s in middle of args",
 			config:            "[global]\n",
 			cliArgs:           stringPointer("-f /etc/ptp4l.conf -s -m"),
