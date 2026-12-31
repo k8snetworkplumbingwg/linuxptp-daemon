@@ -29,6 +29,13 @@ func newMockLeadingInterfaceResolver() *mockLeadingInterfaceResolver {
 	}
 }
 
+func TestExtractUpstreamPortsFromPtpProfileAcceptsServerOnly(t *testing.T) {
+	conf := "[global]\nserverOnly 0\n[eth0]\nserverOnly 0\n[eth1]\nmasterOnly 0\n[eth2]\nserverOnly 1\n"
+	profile := &ptpv1.PtpProfile{Ptp4lConf: &conf}
+
+	assert.Equal(t, []string{"eth0", "eth1"}, extractUpstreamPortsFromPtpProfile(profile))
+}
+
 func (m *mockLeadingInterfaceResolver) GetPhcID(iface string) string {
 	if phcID, ok := m.phcIDs[iface]; ok {
 		return phcID

@@ -296,10 +296,8 @@ func (conf *Ptp4lConf) PopulatePtp4lConf(config *string, cliArgs *string) error 
 					key := line[:split]
 					value := strings.TrimSpace(line[split:])
 					conf.setPtp4lConfOption(currentSectionName, key, value, false)
-					if (key == "masterOnly" && value == "0" && currentSectionName != GlobalSectionName) ||
-						(key == "serverOnly" && value == "0") ||
-						(key == "slaveOnly" && value == "1") ||
-						(key == "clientOnly" && value == "1") {
+					if ((key == "masterOnly" || key == "serverOnly") && value == "0" && currentSectionName != GlobalSectionName) ||
+						((key == "slaveOnly" || key == "clientOnly") && value == "1") {
 						hasSlaveConfigDefined = true
 					}
 				}
@@ -537,7 +535,11 @@ func (conf *Ptp4lConf) RenderPtp4lConf() (configOut string, ifaces config.IFaces
 				// if not defined here, use source defined at nmea section
 				iface.Source = nmea_source
 			}
-			if masterOnly, ok := conf.getPtp4lConfOptionOrEmptyString(section.sectionName, "masterOnly"); ok {
+			masterOnly, ok := conf.getPtp4lConfOptionOrEmptyString(section.sectionName, "masterOnly")
+			if !ok {
+				masterOnly, ok = conf.getPtp4lConfOptionOrEmptyString(section.sectionName, "serverOnly")
+			}
+			if ok {
 				// TODO add error handling
 				iface.IsMaster, _ = strconv.ParseBool(strings.TrimSpace(masterOnly))
 			}

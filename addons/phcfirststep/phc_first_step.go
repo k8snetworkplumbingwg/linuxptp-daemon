@@ -56,7 +56,7 @@ func onPTPConfigChange(_ *interface{}, profile *ptpv1.PtpProfile) error {
 	ifaces := timeReceiverInterfaces(profile)
 	glog.Infof("phc-first-step started: profile=%s interfaces=%v", name, ifaces)
 	if len(ifaces) == 0 {
-		return logFailure(profile, fmt.Errorf("profile %s has no TR interfaces with masterOnly 0", name))
+		return logFailure(profile, fmt.Errorf("profile %s has no TR interfaces with masterOnly 0 or serverOnly 0", name))
 	}
 	timeout, err := measurementTimeout(profile)
 	if err != nil {
@@ -100,7 +100,7 @@ func timeReceiverInterfaces(profile *ptpv1.PtpProfile) []string {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) >= 2 && fields[0] == "masterOnly" && fields[1] == "0" && !seen[section] {
+		if len(fields) >= 2 && (fields[0] == "masterOnly" || fields[0] == "serverOnly") && fields[1] == "0" && !seen[section] {
 			interfaces = append(interfaces, section)
 			seen[section] = true
 		}
@@ -308,9 +308,9 @@ func renderMeasurementConfig(profile *ptpv1.PtpProfile, interfaces []string) (st
 		fields := strings.Fields(line)
 		if len(fields) > 0 {
 			switch fields[0] {
-			case "free_running", "slaveOnly", "uds_address", "uds_ro_address":
+			case "free_running", "slaveOnly", "clientOnly", "uds_address", "uds_ro_address":
 				continue
-			case "masterOnly":
+			case "masterOnly", "serverOnly":
 				if section == globalSectionName {
 					continue
 				}

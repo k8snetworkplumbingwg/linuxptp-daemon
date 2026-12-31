@@ -49,15 +49,15 @@ func TestOnPTPConfigChangeOnlyWhenSelected(t *testing.T) {
 	}
 }
 
-// TestTimeReceiverInterfaces covers selection of masterOnly 0 ports, exclusion of non-port sections,
+// TestTimeReceiverInterfaces covers selection of masterOnly/serverOnly 0 ports, exclusion of non-port sections,
 // and handling of a nil profile.
 func TestTimeReceiverInterfaces(t *testing.T) {
-	conf := "[global]\nmasterOnly 0\n" +
+	conf := "[global]\nserverOnly 0\n" +
 		"[nmea]\nmasterOnly 0\n" +
-		"[unicast_master_table]\nmasterOnly 0\n" +
-		"[eth0]\nmasterOnly 0\n" +
+		"[unicast_master_table]\nserverOnly 0\n" +
+		"[eth0]\nserverOnly 0\n" +
 		"[eth1]\nmasterOnly 0\n" +
-		"[eth2]\nmasterOnly 1\n"
+		"[eth2]\nserverOnly 1\n"
 	profile := &ptpv1.PtpProfile{Ptp4lConf: &conf}
 	got := timeReceiverInterfaces(profile)
 	if want := []string{testInterface0, testInterface1}; !equalStrings(got, want) {
@@ -166,20 +166,24 @@ func TestParseSampleRequiresNonZeroPathDelay(t *testing.T) {
 
 // TestRenderMeasurementConfig verifies global options and selected TR sections are retained while other ports are omitted.
 func TestRenderMeasurementConfig(t *testing.T) {
-	conf := "[global]\ndomainNumber 24\nmasterOnly 0\ndataset_comparison G.8275.x\n" +
-		"[eth0]\nmasterOnly 0\ntransportSpecific 0x1\n" +
+	conf := "[global]\ndomainNumber 24\nmasterOnly 0\nserverOnly 0\nslaveOnly 1\nclientOnly 1\ndataset_comparison G.8275.x\n" +
+		"[eth0]\nserverOnly 0\nclientOnly 1\ntransportSpecific 0x1\n" +
 		"[eth1]\nmasterOnly 0\n" +
-		"[eth2]\nmasterOnly 1\n"
+		"[eth2]\nserverOnly 1\n"
 	got, err := renderMeasurementConfig(&ptpv1.PtpProfile{Ptp4lConf: &conf}, []string{testInterface0, testInterface1})
 	if err != nil {
 		t.Fatalf("renderMeasurementConfig() error: %v", err)
 	}
-	for _, want := range []string{"domainNumber 24", "dataset_comparison G.8275.x", "[eth0]", "[eth1]", "masterOnly 0", "transportSpecific 0x1"} {
+	for _, want := range []string{"domainNumber 24", "dataset_comparison G.8275.x", "[eth0]", "[eth1]", "masterOnly 0", "serverOnly 0", "transportSpecific 0x1"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("rendered config missing %q:\n%s", want, got)
 		}
 	}
-	if strings.Contains(got, "[eth2]") || strings.Count(got, "masterOnly 0") != 2 {
+	if strings.Contains(got, "[eth2]") ||
+		strings.Count(got, "masterOnly 0") != 1 ||
+		strings.Count(got, "serverOnly 0") != 1 ||
+		strings.Contains(got, "clientOnly") ||
+		strings.Count(got, "slaveOnly 1") != 1 {
 		t.Errorf("rendered config included an unselected interface or omitted a TR section:\n%s", got)
 	}
 }

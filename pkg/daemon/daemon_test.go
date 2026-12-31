@@ -954,3 +954,24 @@ func TestRenderPtp4lConf_IfaceSource(t *testing.T) {
 		})
 	}
 }
+
+func TestRenderPtp4lConf_IsMaster(t *testing.T) {
+	tests := []struct {
+		name   string
+		config string
+		want   bool
+	}{
+		{name: "masterOnly", config: "[global]\n[eth0]\nmasterOnly 1\n", want: true},
+		{name: "serverOnly", config: "[global]\n[eth0]\nserverOnly 1\n", want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conf := &daemon.Ptp4lConf{}
+			require.NoError(t, conf.PopulatePtp4lConf(&tt.config, nil))
+			_, ifaces := conf.RenderPtp4lConf()
+			require.Len(t, ifaces, 1)
+			assert.Equal(t, tt.want, ifaces[0].IsMaster)
+		})
+	}
+}
