@@ -131,14 +131,14 @@ type Daemon struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 
-	applyMu                 sync.Mutex // profile apply, HardwareConfig updates and shutdown share hardware
+	applyMu                 sync.Mutex // applies and shutdown share hardware
 	generationMu            sync.Mutex // protects cancellation while another apply holds applyMu
 	profileGeneration       *event.ProfileGeneration
 	cancelProfileGeneration context.CancelFunc
 	hardwareUpdatePending   bool // protected by generationMu; the reconciler serializes full snapshots
 	nextGenerationID        uint64
 	retiring                <-chan struct{}
-	hwUpdateFailed          bool
+	applyPreparationFailed  atomic.Bool // an unchanged desired hardware set may still need a retry
 
 	hwconfigs   *[]ptpv1.HwConfig
 	hwconfigsMu sync.Mutex // protects hwconfigs from concurrent GPSD goroutine writes
@@ -165,44 +165,33 @@ type Daemon struct {
 }
 
 // UpdateHardwareConfig implements controller.HardwareConfigUpdateHandler.
-// It is invoked by the controller reconciler via HardwareConfigHandler
-// (wired in cmd/main.go) to push the effective hardware configuration
-// into the running daemon. The daemon forwards the update to its
-// HardwareConfigManager which resolves and caches DPLL/sysfs commands.
+// It publishes all hardware candidates and waits for hardware preparation in
+// the shared apply when the rendered configuration changes.
 func (dn *Daemon) UpdateHardwareConfig(hwConfigs []ptpv2alpha1.HardwareConfig) error {
-	dn.generationMu.Lock()
-	dn.hardwareUpdatePending = true
-	dn.generationMu.Unlock()
-	dn.cancelCurrentGeneration()
-	// HardwareConfig changes must wait for the same old writers as a PTP apply.
-	dn.applyMu.Lock()
-	defer dn.applyMu.Unlock()
-	dn.generationMu.Lock()
-	dn.hardwareUpdatePending = false
-	dn.generationMu.Unlock()
 	if err := dn.ctx.Err(); err != nil {
 		return err
 	}
-	dn.hwUpdateFailed = true
-	if err := dn.retireProfile(); err != nil {
+	if !dn.ptpUpdate.setHardwareConfigs(hwConfigs) && !dn.applyPreparationFailed.Load() {
+		return nil
+	}
+	dn.generationMu.Lock()
+	dn.hardwareUpdatePending = true
+	if dn.cancelProfileGeneration != nil {
+		dn.cancelProfileGeneration()
+	}
+	dn.generationMu.Unlock()
+	result := make(chan error, 1)
+	select {
+	case dn.ptpUpdate.updateCh <- configUpdate{result: result}:
+	case <-dn.ctx.Done():
+		return dn.ctx.Err()
+	}
+	select {
+	case err := <-result:
 		return err
+	case <-dn.ctx.Done():
+		return dn.ctx.Err()
 	}
-	if len(hwConfigs) != 0 {
-		// Clock-chain resolution cannot depend on a PTP apply that this update blocks.
-		profiles := dn.ptpUpdate.profilesSnapshot()
-		if err := dn.interfaceResolver.Refresh(); err != nil {
-			glog.Warningf("Failed to refresh interface resolver for PTP profiles, name resolution may use stale data: %v", err)
-		}
-		for i := range profiles {
-			dn.interfaceResolver.ResolveProfileInterfaces(&profiles[i])
-		}
-		dn.hardwareConfigManager.SetPtpConfig(&ptpv1.PtpConfig{Spec: ptpv1.PtpConfigSpec{Profile: profiles}})
-	}
-	if err := dn.hardwareConfigManager.UpdateHardwareConfig(hwConfigs); err != nil {
-		return err
-	}
-	dn.hwUpdateFailed = false
-	return nil
 }
 
 // cancelCurrentGeneration closes event admission even if an apply is still running.
@@ -221,7 +210,6 @@ func (dn *Daemon) SetGNSSStatusChangedHandler(handler func()) {
 
 // GetCurrentHardwareConfigs implements controller.HardwareConfigUpdateHandler.
 // Returns the currently applied hardware configurations from the HardwareConfigManager.
-// This is used at startup to initialize lastAppliedConfigs and avoid unnecessary restarts.
 func (dn *Daemon) GetCurrentHardwareConfigs() []ptpv2alpha1.HardwareConfig {
 	return dn.hardwareConfigManager.CloneHardwareConfigs()
 }
@@ -396,11 +384,7 @@ func New(
 	return dn
 }
 
-// Run in a for loop to listen for any LinuxPTPConfUpdate changes
-// This function handles two types of configuration changes:
-// 1. PtpConfig changes (via ConfigMap) - triggers UpdateCh
-// 2. Authentication file changes (via Secret) - triggers fsnotify events (instant detection)
-// Both trigger applyNodePTPProfiles() which restarts PTP processes WITHOUT restarting the pod
+// Run applies profile and hardware updates and watches authentication files.
 func (dn *Daemon) Run(ctx context.Context) {
 	glog.Info("Daemon Run() started, waiting for configuration updates...")
 	go dn.processManager.clockMgr.ProcessEvents(ctx)
@@ -442,14 +426,33 @@ func (dn *Daemon) Run(ctx context.Context) {
 		glog.Warning("fsnotify unavailable, sa_file change detection disabled")
 	}
 
+	var retryCh <-chan time.Time
+	apply := func(update configUpdate) {
+		err := dn.applyNodePTPProfiles(&update)
+		if err != nil && (update.result != nil || update.retry) {
+			dn.applyPreparationFailed.Store(true)
+		}
+		if err != nil {
+			glog.Errorf("linuxPTP apply configuration failed: %v", err)
+			if update.result == nil {
+				// A superseding update must not discard an outstanding hardware retry.
+				if update.retry || (errors.Is(err, context.Canceled) && dn.applyPreparationFailed.Load()) {
+					retryCh = time.After(configApplyRetryDelay)
+				} else {
+					retryCh = nil
+				}
+			}
+		} else {
+			retryCh = nil
+		}
+	}
+
 	for {
 		select {
-		case <-dn.ptpUpdate.UpdateCh:
-			glog.Info("Received configuration update signal via UpdateCh")
-			err := dn.applyNodePTPProfiles()
-			if err != nil {
-				glog.Errorf("linuxPTP apply node profile failed: %v", err)
-			}
+		case update := <-dn.ptpUpdate.updateCh:
+			apply(update)
+		case <-retryCh:
+			apply(configUpdate{})
 		case event, ok := <-saFilesWatcherEventCh:
 			// File system event on sa_file directory detected, set flag for UpdateConfig to handle
 			if !ok {
@@ -494,7 +497,7 @@ func (dn *Daemon) Run(ctx context.Context) {
 			glog.Errorf("fsnotify watcher error: %v", err)
 		case <-dn.stopCh:
 			dn.cancel()
-			// Shutdown and the HardwareConfig controller share hardware ownership.
+			// Shutdown and configuration applies share hardware ownership.
 			dn.applyMu.Lock()
 			if err := dn.retireProfile(); err != nil {
 				glog.Error(err)
@@ -732,7 +735,10 @@ func processShouldRun(profile *ptpv1.PtpProfile, processName string) bool {
 	return false
 }
 
-const profileShutdownGrace = 30 * time.Second
+const (
+	profileShutdownGrace  = 30 * time.Second
+	configApplyRetryDelay = 15 * time.Second
+)
 
 // Caller holds applyMu. A timeout never releases the old generation's resources.
 func (dn *Daemon) retireProfile() error {
@@ -787,15 +793,25 @@ func compareProfilesForApply(a, b ptpv1.PtpProfile) int {
 	return cmp.Compare(*a.Name, *b.Name)
 }
 
-func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
-	// Profile updates and HardwareConfig changes share the same retirement.
+func (dn *Daemon) applyNodePTPProfiles(update *configUpdate) (applyErr error) {
 	dn.applyMu.Lock()
 	defer dn.applyMu.Unlock()
-	dn.nextGenerationID++
-	if dn.hwUpdateFailed {
-		return fmt.Errorf("PTP apply blocked until HardwareConfig update succeeds")
+	if update != nil && update.result != nil {
+		defer func() {
+			if update.result != nil {
+				dn.applyPreparationFailed.Store(applyErr != nil)
+				update.result <- applyErr
+			}
+		}()
+		dn.generationMu.Lock()
+		dn.hardwareUpdatePending = false
+		dn.generationMu.Unlock()
 	}
+	dn.nextGenerationID++
 	if err := dn.retireProfile(); err != nil {
+		if update != nil {
+			update.retry = true
+		}
 		return err
 	}
 	ctx, cancel := context.WithCancel(dn.ctx)
@@ -811,6 +827,9 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 	defer func() {
 		if applyErr != nil {
 			if err := dn.retireProfile(); err != nil {
+				if update != nil {
+					update.retry = true
+				}
 				applyErr = errors.Join(applyErr, err)
 				return
 			}
@@ -822,7 +841,8 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 		return err
 	}
 
-	profiles := dn.ptpUpdate.profilesSnapshot()
+	rendered := dn.ptpUpdate.snapshot()
+	profiles := rendered.profiles
 	glog.Infof("Applying %d node profiles (generation %d)", len(profiles), dn.profileGeneration.ID())
 
 	// Purge the alias store so stale interface→PHC mappings from a previous
@@ -857,21 +877,6 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 
 	relations := reconcileRelatedProfiles(profiles)
 
-	// Update PtpConfig in hardware config manager for clock chain resolution
-	// This is done after sorting and reconciliation to ensure we use the same
-	// processed profiles that will actually be applied. The NodeProfiles are already
-	// filtered to be relevant for this node by calculateNodeProfiles in the controller.
-	if len(profiles) > 0 {
-		ptpConfig := &ptpv1.PtpConfig{
-			Spec: ptpv1.PtpConfigSpec{
-				Profile: profiles,
-			},
-		}
-		dn.hardwareConfigManager.SetPtpConfig(ptpConfig)
-		glog.Infof("Updated PtpConfig in hardware config manager with %d profiles (after sorting and reconciliation)", len(profiles))
-	} else {
-		dn.hardwareConfigManager.SetPtpConfig(nil)
-	}
 	// Refresh interface resolver so RHEL 10 npN name mapping uses current system state
 	if err := dn.interfaceResolver.Refresh(); err != nil {
 		glog.Warningf("Failed to refresh interface resolver, name resolution may use stale data: %v", err)
@@ -913,6 +918,27 @@ func (dn *Daemon) applyNodePTPProfiles() (applyErr error) {
 		}
 
 		dn.interfaceResolver.ResolveProfileInterfaces(profile)
+	}
+
+	// Resolve hardware from the same profiles that will be used to start processes.
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	dn.hardwareConfigManager.SetPtpConfig(&ptpv1.PtpConfig{Spec: ptpv1.PtpConfigSpec{Profile: profiles}})
+	if err = dn.hardwareConfigManager.UpdateHardwareConfig(rendered.hardwareConfigs); err != nil {
+		if update != nil {
+			update.retry = true
+		}
+		return fmt.Errorf("failed to update hardware configuration: %w", err)
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	dn.applyPreparationFailed.Store(false)
+	if update != nil && update.result != nil {
+		// Allow later hardware updates to cancel a slow profile startup.
+		update.result <- nil
+		update.result = nil
 	}
 
 	// Apply standalone (non-HA) profiles

@@ -23,12 +23,47 @@ import (
 	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // reconcileForTest joins starts when tests drive the handler without the event loop.
 func (pm *ProcessManager) reconcileForTest(ctx context.Context) {
 	pm.withActiveGeneration(ctx, func() { pm.reconcileWaiting(ctx, false) })
 	pm.startWG.Wait()
+}
+
+func startDaemonUpdateLoop(t *testing.T, dn *Daemon) {
+	t.Helper()
+	if dn.ptpUpdate == nil {
+		dn.ptpUpdate = &LinuxPTPConfUpdate{}
+	}
+	dn.ptpUpdate.updateCh = make(chan configUpdate, 10)
+	if dn.hwconfigs == nil {
+		dn.hwconfigs = &[]ptpv1.HwConfig{}
+	}
+	if dn.refreshNodePtpDevice == nil {
+		dn.refreshNodePtpDevice = new(bool)
+	}
+	if dn.interfaceResolver == nil {
+		dn.interfaceResolver = network.NewInterfaceResolverWithInterfaces(nil)
+	}
+	if dn.processManager.eventsIn == nil {
+		dn.processManager.eventsIn = make(chan event.Event, 100)
+	}
+	if dn.processManager.eventsOut == nil {
+		dn.processManager.eventsOut = make(chan event.Event, 100)
+	}
+	if dn.processManager.statsIn == nil {
+		dn.processManager.statsIn = dn.processManager.clockMgr.StatsUpdatesCh()
+	}
+	oldPrefix := configPrefix
+	configPrefix = t.TempDir()
+	t.Cleanup(func() { configPrefix = oldPrefix })
+	dn.ctx, dn.cancel = context.WithCancel(dn.ctx)
+	stop, done := make(chan struct{}), make(chan struct{})
+	dn.stopCh = stop
+	go func() { defer close(done); dn.Run(dn.ctx) }()
+	t.Cleanup(func() { close(stop); <-done })
 }
 
 func TestProfileGenerationDropsStaleWorkAndAdmitsStartup(t *testing.T) {
@@ -97,6 +132,8 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 		pm := &ProcessManager{clockMgr: cm}
 		dn := &Daemon{profileGeneration: generation, cancelProfileGeneration: cancel, ctx: context.Background(), nextGenerationID: 1, processManager: pm,
 			readyTracker: &ReadyTracker{}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+		dn.ptpUpdate = &LinuxPTPConfUpdate{rendered: renderedConfig{hardwareConfigs: []ptpv2alpha1.HardwareConfig{{}}}}
+		startDaemonUpdateLoop(t, dn)
 		cm.SetProfileGeneration(generation)
 		pm.installProfileGeneration(generation)
 		clk, err := clock.NewTBC(ptp4lConfig, func() int { return 37 }, &pmc.MockClient{}, "")
@@ -134,7 +171,7 @@ func TestHardwareUpdateWaitsForSourceLossEvenAfterTimeout(t *testing.T) {
 		send(&event.PTPSourceObservation{SourceLost: true})
 		require.ErrorContains(t, dn.UpdateHardwareConfig(nil), "timed out retiring")
 		require.False(t, dn.hardwareConfigManager.HasReadyHardwareConfigs())
-		require.ErrorContains(t, dn.applyNodePTPProfiles(), "HardwareConfig update")
+		require.ErrorContains(t, dn.applyNodePTPProfiles(nil), "timed out retiring")
 		releaseAction()
 		require.NoError(t, dn.UpdateHardwareConfig(nil))
 		require.Len(t, calls, 2)
@@ -176,9 +213,9 @@ func TestShutdownCancelsAnApplyBeforeWaitingForIt(t *testing.T) {
 	stop := make(chan struct{})
 	stopNow := sync.OnceFunc(func() { close(stop) })
 	defer stopNow()
-	updates := make(chan bool, 1)
-	dn := &Daemon{ctx: ctx, cancel: cancel, stopCh: stop, hwUpdateFailed: true,
-		ptpUpdate: &LinuxPTPConfUpdate{UpdateCh: updates}, readyTracker: &ReadyTracker{},
+	updates := make(chan configUpdate, 1)
+	dn := &Daemon{ctx: ctx, cancel: cancel, stopCh: stop,
+		ptpUpdate: &LinuxPTPConfUpdate{updateCh: updates}, readyTracker: &ReadyTracker{},
 		processManager: &ProcessManager{clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil)}}
 	// Keep Run inside applyNodePTPProfiles, as it would be during a blocking start.
 	dn.applyMu.Lock()
@@ -186,7 +223,7 @@ func TestShutdownCancelsAnApplyBeforeWaitingForIt(t *testing.T) {
 	defer unlock()
 	done := make(chan struct{})
 	go func() { defer close(done); dn.Run(ctx) }()
-	updates <- true
+	updates <- configUpdate{}
 	require.Eventually(t, func() bool { return len(updates) == 0 }, time.Second, time.Millisecond)
 	stopNow()
 	select {
@@ -404,6 +441,8 @@ func TestHardwareUpdateWaitsForInitialStart(t *testing.T) {
 		pm.installProfileGeneration(generation)
 		dn := &Daemon{ctx: ctx, profileGeneration: generation, cancelProfileGeneration: cancelGeneration,
 			processManager: pm, readyTracker: &ReadyTracker{}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+		dn.ptpUpdate = &LinuxPTPConfUpdate{rendered: renderedConfig{hardwareConfigs: []ptpv2alpha1.HardwareConfig{{}}}}
+		startDaemonUpdateLoop(t, dn)
 		started := make(chan error, 1)
 		go func() {
 			dn.applyMu.Lock()
@@ -429,6 +468,56 @@ func TestHardwareUpdateWaitsForInitialStart(t *testing.T) {
 	})
 }
 
+func TestHardwareUpdateReturnsBeforeProfileStartupFinishes(t *testing.T) {
+	hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
+	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+	entered, release := make(chan struct{}), make(chan struct{})
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+	var blockFirst sync.Once
+	cm := clockmgr.Init("test", make(chan event.Event, 10), nil, nil, nil, nil)
+	dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+		ptpUpdate: &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: []ptpv1.PtpProfile{{
+			Name: utils.ToPtr("policy_gm"), Ptp4lOpts: utils.ToPtr(""), PtpSettings: map[string]string{"clockType": TGM},
+		}}}}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil),
+		pluginManager: plugin.PluginManager{Plugins: map[string]*plugin.Plugin{"test": {
+			RunsWithHardwareConfig: true,
+			OnPTPConfigChange: func(_ *interface{}, _ *ptpv1.PtpProfile) error {
+				blockFirst.Do(func() { close(entered); <-release })
+				return nil
+			},
+		}}}}
+	startDaemonUpdateLoop(t, dn)
+	hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+		RelatedPtpProfileName: "gm", Profile: ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+	}}
+	first := make(chan error, 1)
+	go func() { first <- dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("profile startup did not begin")
+	}
+	select {
+	case err := <-first:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("hardware publication must not wait for profile startup")
+	}
+	dn.generationMu.Lock()
+	generation := dn.profileGeneration
+	dn.generationMu.Unlock()
+	second := make(chan error, 1)
+	go func() { second <- dn.UpdateHardwareConfig(nil) }()
+	select {
+	case <-generation.Context.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a later hardware update must cancel the in-flight profile")
+	}
+	finish()
+	require.NoError(t, <-second)
+}
+
 // TestHardwareUpdateCancelsPendingApply covers an update before the new generation exists.
 func TestHardwareUpdateCancelsPendingApply(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -443,14 +532,13 @@ func TestHardwareUpdateCancelsPendingApply(t *testing.T) {
 	hwconfigs := []ptpv1.HwConfig{}
 	refresh := false
 	dn := &Daemon{ctx: ctx, profileGeneration: old, cancelProfileGeneration: cancelOld, retiring: retiring,
-		processManager: pm, readyTracker: &ReadyTracker{}, ptpUpdate: &LinuxPTPConfUpdate{}, hwconfigs: &hwconfigs,
+		processManager: pm, readyTracker: &ReadyTracker{},
+		ptpUpdate: &LinuxPTPConfUpdate{rendered: renderedConfig{hardwareConfigs: []ptpv2alpha1.HardwareConfig{{}}}}, hwconfigs: &hwconfigs,
 		refreshNodePtpDevice: &refresh, interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
 		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
-	originalPrefix := configPrefix
-	configPrefix = t.TempDir()
-	t.Cleanup(func() { configPrefix = originalPrefix })
+	startDaemonUpdateLoop(t, dn)
 	applied := make(chan error, 1)
-	go func() { applied <- dn.applyNodePTPProfiles() }()
+	go func() { applied <- dn.applyNodePTPProfiles(nil) }()
 	require.Eventually(t, pm.clockMgr.IsApplying, time.Second, time.Millisecond)
 	updated := make(chan error, 1)
 	go func() { updated <- dn.UpdateHardwareConfig(nil) }()
@@ -463,7 +551,11 @@ func TestHardwareUpdateCancelsPendingApply(t *testing.T) {
 	applyErr, updateErr := <-applied, <-updated
 	require.ErrorIs(t, applyErr, context.Canceled)
 	require.NoError(t, updateErr)
-	require.False(t, refresh, "a superseded apply must not start a new generation")
+	dn.applyMu.Lock()
+	refreshed, generationID := refresh, dn.profileGeneration.ID()
+	dn.applyMu.Unlock()
+	require.True(t, refreshed, "the replacement generation must be applied")
+	require.Equal(t, uint64(2), generationID)
 }
 
 func TestHardwareUpdateCancelsRemainingProfiles(t *testing.T) {
@@ -471,40 +563,47 @@ func TestHardwareUpdateCancelsRemainingProfiles(t *testing.T) {
 		t.Run(map[bool]string{false: "standalone", true: "HA members"}[ha], func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			t.Setenv("PATH", t.TempDir())
+			hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
+			t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
 			profiles := []ptpv1.PtpProfile{
-				{Name: utils.ToPtr("a"), PtpSettings: map[string]string{clockTypeSetting: TGM}},
-				{Name: utils.ToPtr("b"), PtpSettings: map[string]string{clockTypeSetting: TGM}},
+				{Name: utils.ToPtr("a"), Ptp4lOpts: utils.ToPtr(""), PtpSettings: map[string]string{clockTypeSetting: TGM}},
+				{Name: utils.ToPtr("b"), Ptp4lOpts: utils.ToPtr(""), PtpSettings: map[string]string{clockTypeSetting: TGM}},
 			}
 			if ha {
 				profiles = append(profiles, ptpv1.PtpProfile{Name: utils.ToPtr("ha"),
-					PtpSettings: map[string]string{PTP_HA_IDENTIFIER: "a,b"}, Phc2sysOpts: utils.ToPtr("-a -r")})
+					Ptp4lOpts: utils.ToPtr(""), PtpSettings: map[string]string{PTP_HA_IDENTIFIER: "a,b"}, Phc2sysOpts: utils.ToPtr("-a -r")})
 			}
 			entered, release := make(chan struct{}), make(chan struct{})
 			finish := sync.OnceFunc(func() { close(release) })
 			defer finish()
-			calls := make(chan string, len(profiles))
+			calls := make(chan string, len(profiles)+1)
+			var blockFirst sync.Once
 			pm := &ProcessManager{clockMgr: clockmgr.Init("test", nil, nil, nil, nil, nil)}
 			hwconfigs := []ptpv1.HwConfig{}
 			refresh := false
+			oldHardware := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+				Profile: ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+			}}
 			dn := &Daemon{ctx: ctx, processManager: pm, readyTracker: &ReadyTracker{},
-				ptpUpdate: &LinuxPTPConfUpdate{NodeProfiles: profiles}, hwconfigs: &hwconfigs,
+				ptpUpdate: &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: profiles, hardwareConfigs: []ptpv2alpha1.HardwareConfig{oldHardware}}}, hwconfigs: &hwconfigs,
 				refreshNodePtpDevice: &refresh, interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
 				hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil),
 				pluginManager: plugin.PluginManager{Plugins: map[string]*plugin.Plugin{
 					"test": {OnPTPConfigChange: func(_ *interface{}, p *ptpv1.PtpProfile) error {
 						calls <- *p.Name
 						if *p.Name == "a" {
-							close(entered)
-							<-release
+							blockFirst.Do(func() {
+								close(entered)
+								<-release
+							})
 						}
 						return nil
 					}},
 				}}}
-			originalPrefix := configPrefix
-			configPrefix = t.TempDir()
-			t.Cleanup(func() { configPrefix = originalPrefix })
+			startDaemonUpdateLoop(t, dn)
 			applied := make(chan error, 1)
-			go func() { applied <- dn.applyNodePTPProfiles() }()
+			go func() { applied <- dn.applyNodePTPProfiles(nil) }()
 			<-entered
 			dn.generationMu.Lock()
 			generation := dn.profileGeneration
@@ -522,7 +621,12 @@ func TestHardwareUpdateCancelsRemainingProfiles(t *testing.T) {
 			require.ErrorIs(t, applyErr, context.Canceled)
 			require.NoError(t, updateErr)
 			require.Equal(t, "a", <-calls)
-			require.Empty(t, calls, "no later profile hook may run after cancellation")
+			require.Equal(t, "a", <-calls, "the next generation must restart from the first profile")
+			require.Equal(t, "b", <-calls)
+			if ha {
+				require.Equal(t, "ha", <-calls)
+			}
+			require.Empty(t, calls)
 		})
 	}
 }
@@ -596,18 +700,419 @@ func TestRetirementWaitsForEventLoop(t *testing.T) {
 	})
 }
 
-func TestFailedHardwareUpdateBlocksPTPApply(t *testing.T) {
+func TestFailedHardwareUpdateRetriesThroughSharedApply(t *testing.T) {
 	hardwareconfig.SetupMockDpllPinsForTestsWithError(assert.AnError)
 	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
 	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
 	dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
-		ptpUpdate: &LinuxPTPConfUpdate{}, interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
+		ptpUpdate: &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: []ptpv1.PtpProfile{{
+			Name: utils.ToPtr("policy_gm"), Ptp4lOpts: utils.ToPtr(""), PtpSettings: map[string]string{"clockType": TGM},
+		}}}}, interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
 		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
-	require.ErrorContains(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{{}}), "failed to get DPLL pins")
-	require.ErrorContains(t, dn.applyNodePTPProfiles(), "HardwareConfig update")
+	startDaemonUpdateLoop(t, dn)
+	hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+		RelatedPtpProfileName: "gm", Profile: ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+	}}
+	require.ErrorContains(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}), "failed to get DPLL pins")
+	require.True(t, dn.applyPreparationFailed.Load())
 	require.Equal(t, uint64(1), dn.nextGenerationID)
+	hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
+	require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+	require.Len(t, dn.GetCurrentHardwareConfigs(), 1)
+	require.False(t, dn.applyPreparationFailed.Load())
 	require.NoError(t, dn.UpdateHardwareConfig(nil))
-	require.False(t, dn.hwUpdateFailed)
+	require.False(t, dn.applyPreparationFailed.Load())
+}
+
+func TestProfileTriggeredHardwareFailureRetries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var ready atomic.Bool
+		getPins := hardwareconfig.CreateMockDpllPinsGetter(nil, nil)
+		hardwareconfig.SetDpllPinsGetter(func() (*hardwareconfig.PinCache, error) {
+			if !ready.Load() {
+				return nil, assert.AnError
+			}
+			return getPins()
+		})
+		t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+		cm := clockmgr.Init("test", make(chan event.Event, 10), nil, nil, nil, nil)
+		dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+			hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+		startDaemonUpdateLoop(t, dn)
+		hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+			RelatedPtpProfileName: "gm", Profile: ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+		}}
+		require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+		require.NoError(t, dn.ptpUpdate.UpdateConfig([]byte(`[{"name":"policy_gm","ptp4lOpts":"","ptpSettings":{"clockType":"T-GM"}}]`), false))
+		synctest.Wait()
+		require.True(t, dn.applyPreparationFailed.Load())
+		require.Empty(t, dn.GetCurrentHardwareConfigs())
+		dn.applyMu.Lock()
+		unlock := sync.OnceFunc(dn.applyMu.Unlock)
+		defer unlock()
+		require.NoError(t, dn.ptpUpdate.UpdateConfig(
+			[]byte(`[{"name":"policy_gm","ptp4lOpts":"","ptpSettings":{"clockType":"T-GM","marker":"changed"}}]`), false))
+		requested := make(chan struct{})
+		dn.generationMu.Lock()
+		cancelGeneration := dn.cancelProfileGeneration
+		dn.cancelProfileGeneration = sync.OnceFunc(func() { cancelGeneration(); close(requested) })
+		dn.generationMu.Unlock()
+		updated := make(chan error, 1)
+		go func() { updated <- dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}) }()
+		<-requested
+		unlock()
+		require.ErrorContains(t, <-updated, "failed to get DPLL pins")
+
+		ready.Store(true)
+		time.Sleep(configApplyRetryDelay)
+		synctest.Wait()
+		require.False(t, dn.applyPreparationFailed.Load())
+		require.Len(t, dn.GetCurrentHardwareConfigs(), 1)
+	})
+}
+
+func TestInvalidProfileKeepsPendingHardwareRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var ready atomic.Bool
+		getPins := hardwareconfig.CreateMockDpllPinsGetter(nil, nil)
+		hardwareconfig.SetDpllPinsGetter(func() (*hardwareconfig.PinCache, error) {
+			if !ready.Load() {
+				return nil, assert.AnError
+			}
+			return getPins()
+		})
+		t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+		cm := clockmgr.Init("test", make(chan event.Event, 10), nil, nil, nil, nil)
+		dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+			hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+		startDaemonUpdateLoop(t, dn)
+		hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+			RelatedPtpProfileName: "gm", Profile: ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+		}}
+		valid := []byte(`[{"name":"policy_gm","ptp4lOpts":"","ptpSettings":{"clockType":"T-GM"}}]`)
+		require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+		require.NoError(t, dn.ptpUpdate.UpdateConfig(valid, false))
+		synctest.Wait()
+		require.True(t, dn.applyPreparationFailed.Load())
+
+		invalid := []byte(`[{"name":"policy_gm","ptpSettings":{"controllingProfile":"control"}},{"name":"policy_two","ptpSettings":{"controllingProfile":"control"}},{"name":"control"}]`)
+		require.NoError(t, dn.ptpUpdate.UpdateConfig(invalid, false))
+		synctest.Wait()
+		require.True(t, dn.applyPreparationFailed.Load())
+		require.ErrorContains(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}), "multiple profiles")
+
+		ready.Store(true)
+		require.NoError(t, dn.ptpUpdate.UpdateConfig(valid, false))
+		synctest.Wait()
+		require.False(t, dn.applyPreparationFailed.Load())
+		require.Len(t, dn.GetCurrentHardwareConfigs(), 1)
+	})
+}
+
+func TestProfileStartupFailureDoesNotRepeatHardwareInitialization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
+		t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+		var attempts atomic.Int32
+		cm := clockmgr.Init("test", make(chan event.Event, 10), nil, nil, nil, nil)
+		dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+			ptpUpdate: &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: []ptpv1.PtpProfile{{
+				Name: utils.ToPtr("policy_gm"), Ptp4lOpts: utils.ToPtr(""), Ptp4lConf: utils.ToPtr("[invalid"),
+			}}}}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil),
+			pluginManager: plugin.PluginManager{Plugins: map[string]*plugin.Plugin{"test": {
+				RunsWithHardwareConfig: true,
+				OnPTPConfigChange: func(_ *interface{}, _ *ptpv1.PtpProfile) error {
+					attempts.Add(1)
+					return nil
+				},
+			}}}}
+		startDaemonUpdateLoop(t, dn)
+		hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+			RelatedPtpProfileName: "gm", Profile: ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+		}}
+		require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+		synctest.Wait()
+		require.False(t, dn.applyPreparationFailed.Load())
+		require.Equal(t, int32(1), attempts.Load())
+		require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+		time.Sleep(2 * configApplyRetryDelay)
+		synctest.Wait()
+		require.Equal(t, int32(1), attempts.Load())
+	})
+}
+
+func TestProfileRemovalClearsAssociatedHardwareConfig(t *testing.T) {
+	hardwareconfig.SetupMockDpllPinsForTestsWithData(nil)
+	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+	cm := clockmgr.Init("test", make(chan event.Event), nil, nil, nil, nil)
+	hwconfigs := []ptpv1.HwConfig{}
+	refresh := false
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	oldPrefix := configPrefix
+	configPrefix = t.TempDir()
+	t.Cleanup(func() { configPrefix = oldPrefix })
+	dn := &Daemon{ctx: ctx, processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+		ptpUpdate:             &LinuxPTPConfUpdate{updateCh: make(chan configUpdate, 1), rendered: renderedConfig{profiles: []ptpv1.PtpProfile{{Name: utils.ToPtr("policy_gm")}}}},
+		hwconfigs:             &hwconfigs,
+		refreshNodePtpDevice:  &refresh,
+		interfaceResolver:     network.NewInterfaceResolverWithInterfaces(nil),
+		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+	hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+		RelatedPtpProfileName: "gm",
+		Profile:               ptpv2alpha1.HardwareProfile{ClockChain: &ptpv2alpha1.ClockChain{}},
+	}}
+	require.True(t, dn.ptpUpdate.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{hw}))
+	require.NoError(t, dn.hardwareConfigManager.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+	require.Len(t, dn.GetCurrentHardwareConfigs(), 1)
+
+	require.NoError(t, dn.ptpUpdate.UpdateConfig([]byte("[]"), false))
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
+	require.Empty(t, dn.GetCurrentHardwareConfigs())
+}
+
+func TestRenderedConfigTracksBothInputs(t *testing.T) {
+	for _, hardwareFirst := range []bool{true, false} {
+		t.Run(map[bool]string{true: "hardware first", false: "profiles first"}[hardwareFirst], func(t *testing.T) {
+			update := &LinuxPTPConfUpdate{updateCh: make(chan configUpdate, 10)}
+			hwA := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+				RelatedPtpProfileName: "a", Profile: ptpv2alpha1.HardwareProfile{Name: utils.ToPtr("hardware-profile-a")},
+			}}
+			hwA.Name = "hardware-a"
+			hwB := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{RelatedPtpProfileName: "b"}}
+			hwB.Name = "hardware-b"
+			unrelated := ptpv2alpha1.HardwareConfig{}
+			unrelated.Name = "unrelated"
+			configs := []ptpv2alpha1.HardwareConfig{hwB, unrelated, hwA}
+			profileA := []byte(`[{"name":"policy_a","ptpSettings":{"marker":"original"}}]`)
+
+			if hardwareFirst {
+				require.False(t, update.setHardwareConfigs(configs))
+				require.Empty(t, update.snapshot().hardwareConfigs)
+			}
+			require.NoError(t, update.UpdateConfig(profileA, false))
+			if !hardwareFirst {
+				require.True(t, update.setHardwareConfigs(configs))
+			}
+			require.Len(t, update.updateCh, 1)
+			require.NoError(t, update.UpdateConfig(profileA, false))
+			require.Len(t, update.updateCh, 1, "unchanged profiles must not reapply")
+			require.NoError(t, update.UpdateConfig(profileA, true))
+			require.Len(t, update.updateCh, 2, "security changes must force a reapply")
+			require.Error(t, update.UpdateConfig([]byte("{broken"), false))
+			require.Len(t, update.updateCh, 2)
+			snapshot := update.snapshot()
+			require.Len(t, snapshot.profiles, 1)
+			require.Len(t, snapshot.hardwareConfigs, 1)
+			require.Equal(t, "hardware-a", snapshot.hardwareConfigs[0].Name)
+			snapshot.profiles[0].PtpSettings["marker"] = "mutated"
+			*snapshot.hardwareConfigs[0].Spec.Profile.Name = "mutated"
+			*configs[2].Spec.Profile.Name = "caller mutation"
+			snapshot = update.snapshot()
+			require.Equal(t, "original", snapshot.profiles[0].PtpSettings["marker"])
+			require.Equal(t, "hardware-profile-a", *snapshot.hardwareConfigs[0].Spec.Profile.Name)
+			*configs[2].Spec.Profile.Name = "hardware-profile-a"
+
+			configs[2].Status.Sources = []ptpv2alpha1.SourceStatus{{Name: "GNSS"}}
+			configs[2].ResourceVersion = "42"
+			configs[1].Spec.RelatedPtpProfileName = "not-selected"
+			require.False(t, update.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{configs[2], configs[0], configs[1]}),
+				"status, order, and unrelated hardware must not restart PTP")
+			require.Equal(t, "GNSS", update.snapshot().hardwareConfigs[0].Status.Sources[0].Name)
+			configs[2].Spec.Profile.Description = utils.ToPtr("changed")
+			require.True(t, update.setHardwareConfigs(configs), "a selected hardware spec change must reapply")
+			require.NoError(t, update.UpdateConfig([]byte(`{"name":"policy_a","interface":"eth0"}`), false))
+			require.Equal(t, "hardware-a", update.snapshot().hardwareConfigs[0].Name)
+
+			require.NoError(t, update.UpdateConfig([]byte(`[{"name":"policy_b"}]`), false))
+			require.Equal(t, "hardware-b", update.snapshot().hardwareConfigs[0].Name)
+			require.NoError(t, update.UpdateConfig([]byte(`[{"name":"policy_b"},{"name":"policy_a"}]`), false))
+			selected := update.snapshot().hardwareConfigs
+			require.Len(t, selected, 2)
+			require.Equal(t, "hardware-a", selected[0].Name)
+			require.Equal(t, "hardware-b", selected[1].Name)
+			require.True(t, update.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{hwB}))
+			require.Equal(t, "hardware-b", update.snapshot().hardwareConfigs[0].Name)
+			require.NoError(t, update.UpdateConfig([]byte("[]"), false))
+			require.Empty(t, update.snapshot().hardwareConfigs)
+		})
+	}
+}
+
+func TestRenderedConfigSnapshotIsConsistentDuringUpdates(t *testing.T) {
+	update := &LinuxPTPConfUpdate{updateCh: make(chan configUpdate, 200)}
+	hwA := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{RelatedPtpProfileName: "a"}}
+	hwB := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{RelatedPtpProfileName: "b"}}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			_ = update.UpdateConfig([]byte(`[{"name":"policy_a"}]`), false)
+			_ = update.UpdateConfig([]byte(`[{"name":"policy_b"}]`), false)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 100 {
+			update.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{hwA})
+			update.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{hwB})
+		}
+	}()
+	defer wg.Wait()
+	for range 200 {
+		snapshot := update.snapshot()
+		for _, hw := range snapshot.hardwareConfigs {
+			require.Len(t, snapshot.profiles, 1)
+			require.True(t, hardwareconfig.ProfileNamesMatch(*snapshot.profiles[0].Name, hw.Spec.RelatedPtpProfileName))
+		}
+	}
+}
+
+func TestProfileAndHardwareUpdatesUseSameApply(t *testing.T) {
+	type observation struct {
+		marker   string
+		hardware string
+	}
+	for _, hardwareFirst := range []bool{true, false} {
+		t.Run(map[bool]string{true: "hardware first", false: "profiles first"}[hardwareFirst], func(t *testing.T) {
+			var resolutions atomic.Int32
+			getPins := hardwareconfig.CreateMockDpllPinsGetter(nil, nil)
+			hardwareconfig.SetDpllPinsGetter(func() (*hardwareconfig.PinCache, error) {
+				resolutions.Add(1)
+				return getPins()
+			})
+			t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+
+			cm := clockmgr.Init("test", make(chan event.Event, 10), nil, nil, nil, nil)
+			dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm},
+				readyTracker: &ReadyTracker{}, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
+			observed := make(chan observation, 10)
+			dn.pluginManager.Plugins = map[string]*plugin.Plugin{"test": {
+				RunsWithHardwareConfig: true,
+				OnPTPConfigChange: func(_ *interface{}, profile *ptpv1.PtpProfile) error {
+					result := observation{marker: profile.PtpSettings["marker"]}
+					if configs := dn.GetCurrentHardwareConfigs(); len(configs) > 0 {
+						result.hardware = configs[0].Name
+					}
+					observed <- result
+					return nil
+				},
+			}}
+			startDaemonUpdateLoop(t, dn)
+			next := func() observation {
+				t.Helper()
+				select {
+				case result := <-observed:
+					return result
+				case <-time.After(5 * time.Second):
+					t.Fatal("timed out waiting for profile apply")
+					return observation{}
+				}
+			}
+			hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+				RelatedPtpProfileName: "gm", Profile: ptpv2alpha1.HardwareProfile{
+					ClockType: utils.ToPtr(hardwareconfig.ClockTypeTGM), ClockChain: &ptpv2alpha1.ClockChain{},
+				},
+			}}
+			hw.Name = "hardware-gm"
+			other := *hw.DeepCopy()
+			other.Name = "hardware-other"
+			other.Spec.RelatedPtpProfileName = "other"
+			firstProfile := []byte(`[{"name":"policy_gm","ptp4lOpts":"","ptpSettings":{"clockType":"T-GM","marker":"one"}}]`)
+
+			if hardwareFirst {
+				require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw, other}))
+			}
+			require.NoError(t, dn.ptpUpdate.UpdateConfig(firstProfile, false))
+			first := next()
+			if hardwareFirst {
+				require.Equal(t, observation{"one", "hardware-gm"}, first)
+			} else {
+				require.Equal(t, observation{"one", ""}, first)
+				require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw, other}))
+				require.Equal(t, observation{"one", "hardware-gm"}, next())
+			}
+			require.Equal(t, int32(1), resolutions.Load())
+
+			require.NoError(t, dn.ptpUpdate.UpdateConfig(
+				[]byte(`[{"name":"policy_gm","ptp4lOpts":"","ptpSettings":{"clockType":"T-GM","marker":"two"}}]`), false))
+			require.Equal(t, observation{"two", "hardware-gm"}, next())
+			require.Equal(t, int32(2), resolutions.Load(), "a profile-only edit must re-resolve hardware")
+			dn.applyMu.Lock()
+			generation := dn.nextGenerationID
+			dn.applyMu.Unlock()
+			statusOnly := *hw.DeepCopy()
+			statusOnly.Status.Sources = []ptpv2alpha1.SourceStatus{{Name: "GNSS"}}
+			require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{statusOnly, other}))
+			require.Equal(t, int32(2), resolutions.Load(), "status changes must not reapply hardware")
+			dn.applyMu.Lock()
+			unchangedGeneration := dn.nextGenerationID
+			dn.applyMu.Unlock()
+			require.Equal(t, generation, unchangedGeneration)
+			require.Empty(t, observed)
+
+			require.NoError(t, dn.UpdateHardwareConfig(nil))
+			require.Equal(t, observation{"two", ""}, next())
+			require.Empty(t, dn.GetCurrentHardwareConfigs())
+			require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw, other}))
+			require.Equal(t, observation{"two", "hardware-gm"}, next())
+			require.NoError(t, dn.ptpUpdate.UpdateConfig(
+				[]byte(`[{"name":"policy_other","ptp4lOpts":"","ptpSettings":{"clockType":"T-GM","marker":"other"}}]`), false))
+			require.Equal(t, observation{"other", "hardware-other"}, next())
+			require.NoError(t, dn.ptpUpdate.UpdateConfig([]byte("[]"), false))
+			require.Eventually(t, func() bool { return len(dn.GetCurrentHardwareConfigs()) == 0 }, 5*time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestProfileEditReresolvesHardwarePorts(t *testing.T) {
+	getPins, err := createMockDpllPinsGetterFromFile("testdata/perla2-pins.json")
+	require.NoError(t, err)
+	hardwareconfig.SetDpllPinsGetter(getPins)
+	hardwareconfig.SetupMockPtpDeviceResolver()
+	t.Cleanup(hardwareconfig.TeardownMockDpllPinsForTests)
+	t.Cleanup(hardwareconfig.TeardownMockPtpDeviceResolver)
+	commands := hardwareconfig.NewMockCommandExecutor()
+	commands.SetResponse("ethtool", []string{"-i", "eno5"}, "driver: ice\nbus-info: 0000:51:00.0")
+	hardwareconfig.SetCommandExecutor(commands)
+	t.Cleanup(hardwareconfig.ResetCommandExecutor)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	oldPrefix := configPrefix
+	configPrefix = t.TempDir()
+	t.Cleanup(func() { configPrefix = oldPrefix })
+	cm := clockmgr.Init("test", make(chan event.Event, 10), nil, nil, nil, nil)
+	dn := &Daemon{ctx: ctx, processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+		ptpUpdate: &LinuxPTPConfUpdate{updateCh: make(chan configUpdate, 2)}, hwconfigs: &[]ptpv1.HwConfig{},
+		refreshNodePtpDevice: new(bool), interfaceResolver: network.NewInterfaceResolverWithInterfaces(nil),
+		hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(fake.NewClientset(), "", nil)}
+	hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{
+		RelatedPtpProfileName: "tr", Profile: ptpv2alpha1.HardwareProfile{
+			ClockType: utils.ToPtr(hardwareconfig.ClockTypeTBC),
+			ClockChain: &ptpv2alpha1.ClockChain{Structure: []ptpv2alpha1.Subsystem{{
+				Name: "leader", HardwareSpecificDefinitions: "intel/e825",
+				DPLL: ptpv2alpha1.DPLL{NetworkInterface: "eno5", PhaseInputs: map[string]ptpv2alpha1.PinConfig{"GNR-D_SDP0": {}}},
+			}}},
+		},
+	}}
+	hw.Name = "hardware-tr"
+	require.False(t, dn.ptpUpdate.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{hw}))
+	// An HA profile without members resolves hardware without executing pin commands.
+	for _, tc := range []struct {
+		profile string
+		port    string
+	}{
+		{`[{"name":"policy_tr","ptp4lOpts":"","ptp4lConf":"[eno2]\nmasterOnly 0\n","phc2sysOpts":"-a","ptpSettings":{"haProfiles":"missing"}}]`, "eno2"},
+		{`[{"name":"policy_tr","ptp4lOpts":"","ptp4lConf":"[eno3]\nmasterOnly 0\n","phc2sysOpts":"-a","ptpSettings":{"haProfiles":"missing"}}]`, "eno3"},
+	} {
+		require.NoError(t, dn.ptpUpdate.UpdateConfig([]byte(tc.profile), false))
+		require.NoError(t, dn.applyNodePTPProfiles(nil))
+		configs := dn.GetCurrentHardwareConfigs()
+		require.Len(t, configs, 1)
+		require.Equal(t, []string{tc.port}, configs[0].Spec.Profile.ClockChain.Structure[0].Ethernet[0].Ports)
+	}
 }
 
 func TestHardwareConfigResolvesDesiredProfileBeforeFirstApply(t *testing.T) {
@@ -617,13 +1122,21 @@ func TestHardwareConfigResolvesDesiredProfileBeforeFirstApply(t *testing.T) {
 	resolver := network.NewInterfaceResolverWithInterfaces([]string{"lonp0"})
 	stale, _ := resolver.Resolve("lo")
 	require.Equal(t, "lonp0", stale)
-	dn := &Daemon{ctx: context.Background(), processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
-		ptpUpdate:         &LinuxPTPConfUpdate{NodeProfiles: []ptpv1.PtpProfile{{Name: utils.ToPtr("ptpconfig_test"), Interface: utils.ToPtr("lo")}}},
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	oldPrefix := configPrefix
+	configPrefix = t.TempDir()
+	t.Cleanup(func() { configPrefix = oldPrefix })
+	dn := &Daemon{ctx: ctx, processManager: &ProcessManager{clockMgr: cm}, readyTracker: &ReadyTracker{},
+		ptpUpdate: &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: []ptpv1.PtpProfile{{
+			Name: utils.ToPtr("ptpconfig_test"), Interface: utils.ToPtr("lo"), Ptp4lOpts: utils.ToPtr(""), PtpSettings: map[string]string{"clockType": TGM},
+		}}}}, hwconfigs: &[]ptpv1.HwConfig{}, refreshNodePtpDevice: new(bool),
 		interfaceResolver: resolver, hardwareConfigManager: hardwareconfig.NewHardwareConfigManager(nil, "", nil)}
 	hw := ptpv2alpha1.HardwareConfig{Spec: ptpv2alpha1.HardwareConfigSpec{RelatedPtpProfileName: "test", Profile: ptpv2alpha1.HardwareProfile{
 		ClockType: utils.ToPtr(hardwareconfig.ClockTypeTGM), ClockChain: &ptpv2alpha1.ClockChain{},
 	}}}
-	require.NoError(t, dn.UpdateHardwareConfig([]ptpv2alpha1.HardwareConfig{hw}))
+	require.True(t, dn.ptpUpdate.setHardwareConfigs([]ptpv2alpha1.HardwareConfig{hw}))
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
 	t.Run("refreshes stale interface cache", func(t *testing.T) {
 		if _, err := os.Stat("/sys/class/net/lo"); err != nil {
 			t.Skipf("requires Linux sysfs with a loopback interface: %v", err)
