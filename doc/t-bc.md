@@ -15,6 +15,44 @@ The TR ptp4l instance must emit the level-5 `selected local clock ... as best ma
 
 <img src="holdover.png" alt="Holdover" width="500">
 
+### Holdover limits for 4-hour and 8-hour oscillators
+
+The DPLL time-error estimate starts at 10 ns in T-GM and T-BC/T-TSC holdover.
+
+| Oscillator | Time-error model | Effect of `localMaxHoldoverOffset` and `localHoldoverTimeout` |
+| --- | --- | --- |
+| 4-hour or no recognized oscillator | Linear drift at `localMaxHoldoverOffset / localHoldoverTimeout` ns/s. | Both settings determine the drift rate as well as the state transition limits below. |
+| Detected 8-hour | Quadratic aging at 0.3 ppb/day plus a linear term, calibrated to reach 1500 ns total error after eight hours. | The curve keeps its eight-hour calibration. The configured offset limit and timeout still apply. |
+
+For both models, the leading DPLL's `HardwareConfig` `holdoverParameters`
+control the following state transitions:
+
+| `HardwareConfig` field | T-GM | T-BC / T-TSC |
+| --- | --- | --- |
+| `localMaxHoldoverOffset` (ns) | Enter FREERUN when the estimated offset exceeds this limit. | Enter FREERUN when the estimated offset exceeds this limit. |
+| `localHoldoverTimeout` (s) | After this time, holdover is out of spec. It can continue until the offset exceeds `localMaxHoldoverOffset`. | Enter FREERUN when the timer expires, or earlier if the offset exceeds `localMaxHoldoverOffset`. |
+
+In T-GM, exceeding `maxInSpecOffset` also makes holdover out of spec, even
+before the timeout. An omitted or zero `localHoldoverTimeout` in `HardwareConfig`
+uses the four-hour default (14400 s); an omitted or zero `localMaxHoldoverOffset`
+uses 1500 ns.
+
+For example, set `localMaxHoldoverOffset: 300` and `localHoldoverTimeout: 7200`
+(two hours) in `holdoverParameters`. With `maxInSpecOffset` omitted, it defaults
+to 100 ns. Considering only the 300 ns limit and the timeout, the approximate
+FREERUN times are:
+
+| Oscillator | T-GM | T-BC / T-TSC |
+| --- | --- | --- |
+| 4-hour or fallback | 1 h 56 min 12 s (offset limit) | 1 h 56 min 12 s (offset limit) |
+| Detected 8-hour | 3 h 27 min 26 s (offset limit; out of spec after at most two hours) | 2 h (timeout) |
+
+These times account for rounding to whole nanoseconds and one-second sampling.
+The linear estimate exceeds the 100 ns in-spec limit after about 36 min 12 s.
+Once the leading DPLL is out of spec in T-BC / T-TSC, a subsequent hardware
+notification can cause it to publish FREERUN while the hardware still reports
+HOLDOVER. The clock can then enter FREERUN before the time shown in the table.
+
 ## Configure
 
 A Triple-NIC T-BC configuration example is shown below. The `PtpConfig` resource contains two profiles:

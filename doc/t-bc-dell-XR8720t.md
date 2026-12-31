@@ -346,6 +346,9 @@ spec:
 
 ### HardwareConfig
 
+See [holdover limits for 4-hour and 8-hour oscillators](t-bc.md#holdover-limits-for-4-hour-and-8-hour-oscillators)
+for how the offset limit and timeout end T-BC / T-TSC holdover.
+
 ```yaml
 apiVersion: ptp.openshift.io/v2alpha1
 kind: HardwareConfig
