@@ -263,8 +263,8 @@ func applyTestProfile(t *testing.T, profile *ptpv1.PtpProfile) {
 		nil,
 		nil,
 		&LinuxPTPConfUpdate{
-			UpdateCh:     make(chan bool),
-			NodeProfiles: []ptpv1.PtpProfile{*profile},
+			updateCh: make(chan configUpdate),
+			rendered: renderedConfig{profiles: []ptpv1.PtpProfile{*profile}},
 		},
 		stopCh,
 		[]string{"e810"},
@@ -358,8 +358,8 @@ func Test_applyProfile_TBC(t *testing.T) {
 		nil,
 		nil,
 		&LinuxPTPConfUpdate{
-			UpdateCh:     make(chan bool),
-			NodeProfiles: []ptpv1.PtpProfile{},
+			updateCh: make(chan configUpdate),
+			rendered: renderedConfig{profiles: []ptpv1.PtpProfile{}},
 		},
 		stopCh,
 		[]string{"e810"},
@@ -435,7 +435,7 @@ func Test_applyProfile_DualNICBCHAClockType(t *testing.T) {
 
 	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
 	t.Cleanup(dn.cancel)
-	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: profiles}
+	dn.ptpUpdate = &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: profiles}}
 	topology, err := NewProfileTopology(profiles)
 	require.NoError(t, err)
 
@@ -499,7 +499,7 @@ func Test_applyProfile_DualNICBCHA_ActiveMemberRemoved(t *testing.T) {
 
 	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
 	t.Cleanup(dn.cancel)
-	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: profiles}
+	dn.ptpUpdate = &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: profiles}}
 
 	// The missing member must be dropped, not abort topology construction.
 	topology, err := NewProfileTopology(profiles)
@@ -550,7 +550,7 @@ func Test_applyProfile_DualNICBCHA_AllMembersRemoved(t *testing.T) {
 
 	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
 	t.Cleanup(dn.cancel)
-	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: profiles}
+	dn.ptpUpdate = &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: profiles}}
 
 	topology, err := NewProfileTopology(profiles)
 	require.NoError(t, err, "all members missing must not fail topology construction")
@@ -624,12 +624,12 @@ func Test_applyProfile_DualNICBCHA_ReapplyTransitions(t *testing.T) {
 		PtpSettings: map[string]string{"unitTest": configDir, PTP_HA_IDENTIFIER: "bc1,bc2"}}
 
 	// apply runs the real production apply path (which re-snapshots and re-applies
-	// the profile set, retiring the previous generation first). profilesSnapshot
+	// the profile set, retiring the previous generation first). snapshot
 	// deep-copies, so the source profiles are safe to reuse across applies.
 	apply := func(profiles ...ptpv1.PtpProfile) {
 		t.Helper()
-		dn.ptpUpdate.NodeProfiles = profiles
-		require.NoError(t, dn.applyNodePTPProfiles(), "apply must succeed, not abort")
+		dn.ptpUpdate.rendered.profiles = profiles
+		require.NoError(t, dn.applyNodePTPProfiles(nil), "apply must succeed, not abort")
 	}
 
 	// cfgName returns the config name of the process created for profileName, or ""
@@ -759,8 +759,8 @@ func Test_applyProfile_TGM(t *testing.T) {
 		nil,
 		nil,
 		&LinuxPTPConfUpdate{
-			UpdateCh:     make(chan bool),
-			NodeProfiles: []ptpv1.PtpProfile{},
+			updateCh: make(chan configUpdate),
+			rendered: renderedConfig{profiles: []ptpv1.PtpProfile{}},
 		},
 		stopCh,
 		[]string{"e810"},
@@ -1931,9 +1931,9 @@ func TestApplyProfilesClearsAllMetrics(t *testing.T) {
 	ct := NewCondiitonsTester(t, event.GM)
 	dn := NewDaemonForTests(&ReadyTracker{}, ct.pm)
 	t.Cleanup(dn.cancel)
-	dn.ptpUpdate = &LinuxPTPConfUpdate{NodeProfiles: []ptpv1.PtpProfile{{
+	dn.ptpUpdate = &LinuxPTPConfUpdate{rendered: renderedConfig{profiles: []ptpv1.PtpProfile{{
 		Name: stringPointer("gm"), Ptp4lOpts: stringPointer(""), PtpSettings: map[string]string{"clockType": TGM},
-	}}}
+	}}}}
 	dn.hwconfigs = &[]ptpv1.HwConfig{}
 	dn.refreshNodePtpDevice = new(bool)
 	dn.interfaceResolver = network.NewInterfaceResolverWithInterfaces(nil)
@@ -1969,7 +1969,7 @@ func TestApplyProfilesClearsAllMetrics(t *testing.T) {
 		}
 	}
 
-	require.NoError(t, dn.applyNodePTPProfiles())
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
 	for _, s := range series {
 		switch metric := s.metric.(type) {
 		case *prometheus.GaugeVec:
@@ -1980,15 +1980,15 @@ func TestApplyProfilesClearsAllMetrics(t *testing.T) {
 	}
 	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "gm")))
 
-	dn.ptpUpdate.NodeProfiles = append(dn.ptpUpdate.NodeProfiles, ptpv1.PtpProfile{
+	dn.ptpUpdate.rendered.profiles = append(dn.ptpUpdate.rendered.profiles, ptpv1.PtpProfile{
 		Name: stringPointer("slave"), Ptp4lOpts: stringPointer(""), Ptp4lConf: stringPointer("[global]\nslaveOnly 1\n[slave-port]\n"),
 	})
-	require.NoError(t, dn.applyNodePTPProfiles())
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
 	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "slave")))
 	UpdateProcessStatusMetrics(event.Ptp4lProcessName, "ptp4l.0.config", PtpProcessUp)
 	UpdateProcessStatusMetrics(event.PMCProcessName, "ptp4l.1.config", PtpProcessUp)
-	dn.ptpUpdate.NodeProfiles = dn.ptpUpdate.NodeProfiles[:1]
-	require.NoError(t, dn.applyNodePTPProfiles())
+	dn.ptpUpdate.rendered.profiles = dn.ptpUpdate.rendered.profiles[:1]
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
 	assert.False(t, ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
 	assert.False(t, ProcessStatus.DeleteLabelValues(event.PMCProcessName, NodeName, "ptp4l.1.config"))
 	assert.False(t, Threshold.DeleteLabelValues(thresholdHoldoverTimeout, NodeName, "slave"))
@@ -1996,22 +1996,22 @@ func TestApplyProfilesClearsAllMetrics(t *testing.T) {
 
 	UpdateProcessStatusMetrics(event.Ptp4lProcessName, "ptp4l.0.config", PtpProcessUp)
 	processRestartCounter(event.Ptp4lProcessName, "ptp4l.0.config").Inc()
-	require.NoError(t, dn.applyNodePTPProfiles())
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
 	assert.False(t, ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
 	assert.False(t, ProcessRestartCount.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
 	assert.Equal(t, float64(5), testutil.ToFloat64(Threshold.WithLabelValues(thresholdHoldoverTimeout, NodeName, "gm")))
 
 	UpdateProcessStatusMetrics(event.Ptp4lProcessName, "ptp4l.0.config", PtpProcessUp)
 	assert.Equal(t, float64(1), testutil.ToFloat64(ProcessStatus.WithLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config")))
-	dn.ptpUpdate.NodeProfiles = nil
-	require.NoError(t, dn.applyNodePTPProfiles())
+	dn.ptpUpdate.rendered.profiles = nil
+	require.NoError(t, dn.applyNodePTPProfiles(nil))
 	assert.False(t, Threshold.DeleteLabelValues(thresholdHoldoverTimeout, NodeName, "gm"))
 	assert.False(t, ProcessStatus.DeleteLabelValues(event.Ptp4lProcessName, NodeName, "ptp4l.0.config"))
 
-	dn.ptpUpdate.NodeProfiles = []ptpv1.PtpProfile{{
+	dn.ptpUpdate.rendered.profiles = []ptpv1.PtpProfile{{
 		Name: stringPointer("broken"), Ptp4lConf: stringPointer("[invalid"),
 	}}
-	require.ErrorContains(t, dn.applyNodePTPProfiles(), "Section missing closing")
+	require.ErrorContains(t, dn.applyNodePTPProfiles(nil), "Section missing closing")
 	assert.False(t, Threshold.DeleteLabelValues(thresholdHoldoverTimeout, NodeName, "broken"))
 }
 

@@ -220,10 +220,9 @@ func main() {
 
 // controllerManagerSetup holds the controller manager and its context
 type controllerManagerSetup struct {
-	mgr                ctrl.Manager
-	mgrCtx             context.Context
-	mgrCancel          context.CancelFunc
-	hwConfigReconciler *controller.HardwareConfigReconciler
+	mgr       ctrl.Manager
+	mgrCtx    context.Context
+	mgrCancel context.CancelFunc
 }
 
 // setupControllerManager creates and starts the controller manager with required controllers
@@ -275,15 +274,11 @@ func setupControllerManager(cfg *rest.Config, nodeName string, ptpConfUpdate *da
 	// Setup HardwareConfig controller (always enabled when controller manager is active)
 	glog.Info("Setting up HardwareConfig controller")
 	hwConfigReconciler := &controller.HardwareConfigReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		NodeName: nodeName,
-		// HardwareConfigHandler is the daemon instance. This allows the
-		// HardwareConfig controller to call daemon.UpdateHardwareConfig(...)
-		// when reconciled configs change. The daemon then forwards the
-		// update to its HardwareConfigManager for resolution/caching.
+		Client:                mgr.GetClient(),
+		Scheme:                mgr.GetScheme(),
+		NodeName:              nodeName,
 		HardwareConfigHandler: daemonInstance,
-		ConfigUpdate:          ptpConfUpdate, // Enable hardware config to trigger PTP restarts
+		ConfigUpdate:          ptpConfUpdate,
 	}
 
 	if err = hwConfigReconciler.SetupWithManager(mgr, enablePtpConfigController, profileDir); err != nil {
@@ -303,10 +298,9 @@ func setupControllerManager(cfg *rest.Config, nodeName string, ptpConfUpdate *da
 	glog.Info("Controller manager started successfully")
 
 	return &controllerManagerSetup{
-		mgr:                mgr,
-		mgrCtx:             mgrCtx,
-		mgrCancel:          mgrCancel,
-		hwConfigReconciler: hwConfigReconciler,
+		mgr:       mgr,
+		mgrCtx:    mgrCtx,
+		mgrCancel: mgrCancel,
 	}, nil
 }
 
@@ -385,12 +379,6 @@ func runHybridMode(cfg *rest.Config, cp *cliParams, nodeName string, ptpConfUpda
 			// Read PtpConfig from file
 			if fileErr := readAndUpdatePtpConfigFromFile(cp.profileDir, nodeNameForDevice, ptpConfUpdate); fileErr != nil {
 				glog.Errorf("Failed to read/update PtpConfig from file: %v", fileErr)
-			} else {
-				// Trigger HardwareConfig reconciliation after profiles are updated
-				// This ensures HardwareConfigs are applied when PtpConfig becomes active
-				if cmSetup.hwConfigReconciler != nil {
-					cmSetup.hwConfigReconciler.TriggerReconciliationForProfileChange()
-				}
 			}
 		case sig := <-sigCh:
 			glog.Info("signal received, shutting down", sig)

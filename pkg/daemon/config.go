@@ -2,16 +2,20 @@ package daemon
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/alias"
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/hardwareconfig"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/network"
 	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/synce"
 
@@ -21,6 +25,7 @@ import (
 	"github.com/golang/glog"
 
 	ptpv1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v1"
+	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 )
 
 // predefined config section names
@@ -33,66 +38,83 @@ const (
 // cliArgsSlaveFlagsRegex matches --slaveOnly or --clientOnly with value 1 in command-line arguments
 var cliArgsSlaveFlagsRegex = regexp.MustCompile(`--(slaveOnly|clientOnly)(\s+1|=1)(\s|$)`)
 
-// LinuxPTPUpdate controls whether to update linuxPTP conf
-// and contains linuxPTP conf to be updated. It's rendered
-// and passed to linuxptp instance by daemon.
-type LinuxPTPConfUpdate struct {
-	mu sync.Mutex // config writers, apply and HardwareConfig reconciliation share the desired profiles
+type renderedConfig struct {
+	profiles        []ptpv1.PtpProfile
+	hardwareConfigs []ptpv2alpha1.HardwareConfig
+}
 
-	UpdateCh               chan bool
-	NodeProfiles           []ptpv1.PtpProfile
+type configUpdate struct {
+	result chan error // non-nil until hardware preparation is acknowledged
+	retry  bool       // retirement or hardware preparation needs another attempt
+}
+
+// LinuxPTPConfUpdate holds the desired configuration consumed by the daemon.
+type LinuxPTPConfUpdate struct {
+	mu sync.Mutex
+
+	updateCh               chan configUpdate
+	rendered               renderedConfig
+	hardwareConfigs        []ptpv2alpha1.HardwareConfig // includes currently unmatched candidates
 	appliedNodeProfileJSON []byte
 	defaultPTP4lConfig     []byte
 }
 
-// TriggerRestartForHardwareChange implements HardwareConfigRestartTrigger interface
-// This triggers the same restart mechanism used for PtpConfig changes
-func (l *LinuxPTPConfUpdate) TriggerRestartForHardwareChange() error {
-	glog.Info("Triggering PTP restart due to hardware configuration change")
-
-	// Send the same signal that PtpConfig changes use
-	select {
-	case l.UpdateCh <- true:
-		glog.Info("Successfully sent restart signal for hardware configuration change")
-		return nil
-	default:
-		// Channel might be full, this shouldn't normally happen but handle gracefully
-		glog.Warning("UpdateCh channel is full, restart signal may be delayed")
-		go func() {
-			l.UpdateCh <- true
-		}()
-		return nil
-	}
-}
-
-// GetCurrentPTPProfiles implements HardwareConfigRestartTrigger interface
-// Returns the names of currently active PTP profiles
-func (l *LinuxPTPConfUpdate) GetCurrentPTPProfiles() []string {
+func (l *LinuxPTPConfUpdate) snapshot() renderedConfig {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.NodeProfiles == nil {
-		return []string{}
+	result := renderedConfig{
+		profiles:        make([]ptpv1.PtpProfile, len(l.rendered.profiles)),
+		hardwareConfigs: make([]ptpv2alpha1.HardwareConfig, len(l.rendered.hardwareConfigs)),
 	}
+	for i := range result.profiles {
+		l.rendered.profiles[i].DeepCopyInto(&result.profiles[i])
+	}
+	for i := range result.hardwareConfigs {
+		l.rendered.hardwareConfigs[i].DeepCopyInto(&result.hardwareConfigs[i])
+	}
+	return result
+}
 
-	profileNames := make([]string, 0, len(l.NodeProfiles))
-	for _, profile := range l.NodeProfiles {
-		if profile.Name != nil {
-			profileNames = append(profileNames, *profile.Name)
+// GetRenderedHardwareConfigs returns the hardware configs selected by the current profiles.
+func (l *LinuxPTPConfUpdate) GetRenderedHardwareConfigs() []ptpv2alpha1.HardwareConfig {
+	return l.snapshot().hardwareConfigs
+}
+
+// renderHardwareConfigs is called with mu held.
+func (l *LinuxPTPConfUpdate) renderHardwareConfigs() {
+	var selected []ptpv2alpha1.HardwareConfig
+	for _, hw := range l.hardwareConfigs {
+		for _, profile := range l.rendered.profiles {
+			if profile.Name != nil && hardwareconfig.ProfileNamesMatch(*profile.Name, hw.Spec.RelatedPtpProfileName) {
+				selected = append(selected, hw)
+				break
+			}
 		}
 	}
-
-	glog.Infof("Current active PTP profiles: %v", profileNames)
-	return profileNames
+	slices.SortFunc(selected, func(a, b ptpv2alpha1.HardwareConfig) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+	})
+	l.rendered.hardwareConfigs = selected
 }
 
-func (l *LinuxPTPConfUpdate) profilesSnapshot() []ptpv1.PtpProfile {
+func (l *LinuxPTPConfUpdate) setHardwareConfigs(configs []ptpv2alpha1.HardwareConfig) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	profiles := make([]ptpv1.PtpProfile, len(l.NodeProfiles))
-	for i := range l.NodeProfiles {
-		l.NodeProfiles[i].DeepCopyInto(&profiles[i])
+	previous := l.rendered.hardwareConfigs
+	l.hardwareConfigs = make([]ptpv2alpha1.HardwareConfig, len(configs))
+	for i := range configs {
+		configs[i].DeepCopyInto(&l.hardwareConfigs[i])
 	}
-	return profiles
+	l.renderHardwareConfigs()
+	if len(previous) != len(l.rendered.hardwareConfigs) {
+		return true
+	}
+	for i, hw := range l.rendered.hardwareConfigs {
+		if previous[i].Name != hw.Name || previous[i].Namespace != hw.Namespace || !reflect.DeepEqual(previous[i].Spec, hw.Spec) {
+			return true
+		}
+	}
+	return false
 }
 
 type ptp4lConfOption struct {
@@ -179,7 +201,7 @@ func NewLinuxPTPConfUpdate() (*LinuxPTPConfUpdate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %v", PTP4L_CONF_FILE_PATH, err)
 	}
-	return &LinuxPTPConfUpdate{UpdateCh: make(chan bool, 10), defaultPTP4lConfig: defaultPTP4lConfig}, nil
+	return &LinuxPTPConfUpdate{updateCh: make(chan configUpdate, 10), defaultPTP4lConfig: defaultPTP4lConfig}, nil
 }
 
 // UpdateConfig updates the PTP configuration from the provided JSON.
@@ -190,7 +212,7 @@ func (l *LinuxPTPConfUpdate) UpdateConfig(nodeProfilesJSON []byte, ptpAuthUpdate
 	changed, err := l.setProfiles(nodeProfilesJSON, ptpAuthUpdated)
 	l.mu.Unlock()
 	if changed {
-		l.UpdateCh <- true
+		l.updateCh <- configUpdate{}
 	}
 	return err
 }
@@ -210,7 +232,8 @@ func (l *LinuxPTPConfUpdate) setProfiles(nodeProfilesJSON []byte, ptpAuthUpdated
 	if nodeProfiles, ok := tryToLoadConfig(nodeProfilesJSON); ok {
 		glog.Infof("load profiles: %d profiles loaded", len(nodeProfiles))
 		l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
-		l.NodeProfiles = nodeProfiles
+		l.rendered.profiles = nodeProfiles
+		l.renderHardwareConfigs()
 		return true, nil
 	}
 
@@ -224,7 +247,8 @@ func (l *LinuxPTPConfUpdate) setProfiles(nodeProfilesJSON []byte, ptpAuthUpdated
 
 		glog.Info("load profiles using old method")
 		l.appliedNodeProfileJSON = bytes.Clone(nodeProfilesJSON)
-		l.NodeProfiles = nodeProfiles
+		l.rendered.profiles = nodeProfiles
+		l.renderHardwareConfigs()
 		return true, nil
 	}
 

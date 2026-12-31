@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/k8snetworkplumbingwg/linuxptp-daemon/pkg/daemon"
 	ptpv2alpha1 "github.com/k8snetworkplumbingwg/ptp-operator/api/v2alpha1"
 	"github.com/stretchr/testify/assert"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -40,25 +41,6 @@ func (m *MockHardwareConfigHandler) GetCurrentHardwareConfigs() []ptpv2alpha1.Ha
 		result[i] = *m.CurrentHardwareConfigs[i].DeepCopy()
 	}
 	return result
-}
-
-// MockHardwareConfigRestartTrigger implements HardwareConfigRestartTrigger for testing
-type MockHardwareConfigRestartTrigger struct {
-	RestartTriggerCount int
-	CurrentProfiles     []string
-	RestartError        error // Set this to simulate restart failures
-}
-
-func (m *MockHardwareConfigRestartTrigger) TriggerRestartForHardwareChange() error {
-	m.RestartTriggerCount++
-	return m.RestartError
-}
-
-func (m *MockHardwareConfigRestartTrigger) GetCurrentPTPProfiles() []string {
-	if m == nil {
-		return []string{}
-	}
-	return m.CurrentProfiles
 }
 
 // Helper function to create a test hardware config
@@ -176,194 +158,6 @@ func TestSyncHardwareConfigStatusesWhenApplicableStatusAliasesDaemonStatus(t *te
 	assert.Equal(t, "Matched GNSS tty exposed by USB device 1546:01a9", storedConfig.Status.Sources[0].Gnss.MatchResult)
 }
 
-func TestCalculateNodeHardwareConfigs(t *testing.T) {
-	testCases := []struct {
-		name                 string
-		nodeName             string
-		activeProfiles       []string
-		hwConfigs            []ptpv2alpha1.HardwareConfig
-		expectedConfigsCount int
-		expectedConfigNames  []string
-		description          string
-	}{
-		{
-			name:                 "no hardware configs",
-			nodeName:             "test-node",
-			activeProfiles:       []string{"ptpconfig_grandmaster"},
-			hwConfigs:            []ptpv2alpha1.HardwareConfig{},
-			expectedConfigsCount: 0,
-			expectedConfigNames:  []string{},
-			description:          "Should return empty when no configs provided",
-		},
-		{
-			name:           "single hardware config with matching active profile",
-			nodeName:       "test-node",
-			activeProfiles: []string{"ptpconfig_grandmaster"},
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("gm-config", "grandmaster-profile", "grandmaster"),
-			},
-			expectedConfigsCount: 1,
-			expectedConfigNames:  []string{"grandmaster-profile"},
-			description:          "Should include config when related profile is active",
-		},
-		{
-			name:           "single hardware config with non-matching active profile",
-			nodeName:       "test-node",
-			activeProfiles: []string{"ptpconfig_boundary-clock"},
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("gm-config", "grandmaster-profile", "grandmaster"),
-			},
-			expectedConfigsCount: 0,
-			expectedConfigNames:  []string{},
-			description:          "Should exclude config when related profile is not active",
-		},
-		{
-			name:           "multiple hardware configs, all matching",
-			nodeName:       "worker-node",
-			activeProfiles: []string{"ptpconfig_boundary-clock", "ptpconfig_ordinary-clock"},
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("bc-config", "boundary-clock-profile", "boundary-clock"),
-				createTestHardwareConfig("oc-config", "ordinary-clock-profile", "ordinary-clock"),
-			},
-			expectedConfigsCount: 2,
-			expectedConfigNames:  []string{"boundary-clock-profile", "ordinary-clock-profile"},
-			description:          "Should include all configs when all related profiles are active",
-		},
-		{
-			name:           "multiple hardware configs, partial matching",
-			nodeName:       "worker-node",
-			activeProfiles: []string{"ptpconfig_boundary-clock"},
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("bc-config", "boundary-clock-profile", "boundary-clock"),
-				createTestHardwareConfig("oc-config", "ordinary-clock-profile", "ordinary-clock"),
-			},
-			expectedConfigsCount: 1,
-			expectedConfigNames:  []string{"boundary-clock-profile"},
-			description:          "Should only include configs whose related profiles are active",
-		},
-		{
-			name:           "hardware config without related profile",
-			nodeName:       "test-node",
-			activeProfiles: []string{"ptpconfig_grandmaster"},
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("no-profile-config", "some-profile", ""), // Empty relatedPtpProfileName
-			},
-			expectedConfigsCount: 0,
-			expectedConfigNames:  []string{},
-			description:          "Should exclude configs without relatedPtpProfileName",
-		},
-		{
-			name:           "no active profiles - excludes all configs",
-			nodeName:       "test-node",
-			activeProfiles: []string{},
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("gm-config", "grandmaster-profile", "grandmaster"),
-			},
-			expectedConfigsCount: 0,
-			expectedConfigNames:  []string{},
-			description:          "Should exclude all configs when no active profiles (no profiles means no hardware configs needed)",
-		},
-		{
-			name:           "no active profiles - excludes all configs",
-			nodeName:       "test-node",
-			activeProfiles: []string{}, // Empty list means no active profiles
-			hwConfigs: []ptpv2alpha1.HardwareConfig{
-				createTestHardwareConfig("gm-config", "grandmaster-profile", "grandmaster"),
-			},
-			expectedConfigsCount: 0,
-			expectedConfigNames:  []string{},
-			description:          "Should exclude all configs when no active profiles exist",
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Always provide a mock ConfigUpdate (required field)
-			// Use empty profiles list if nil is specified in test
-			activeProfiles := tc.activeProfiles
-			if activeProfiles == nil {
-				activeProfiles = []string{} // Default to empty list
-			}
-			mockTrigger := &MockHardwareConfigRestartTrigger{
-				CurrentProfiles: activeProfiles,
-			}
-
-			reconciler := &HardwareConfigReconciler{
-				NodeName:     tc.nodeName,
-				ConfigUpdate: mockTrigger, // Always set - required field
-			}
-
-			result := reconciler.calculateNodeHardwareConfigs(context.TODO(), tc.hwConfigs)
-
-			assert.Len(t, result, tc.expectedConfigsCount,
-				"%s: Expected %d hardware configs, got %d", tc.description, tc.expectedConfigsCount, len(result))
-
-			var actualConfigNames []string
-			for _, hwConfig := range result {
-				if hwConfig.Spec.Profile.Name != nil {
-					actualConfigNames = append(actualConfigNames, *hwConfig.Spec.Profile.Name)
-				}
-			}
-			assert.ElementsMatch(t, tc.expectedConfigNames, actualConfigNames,
-				"%s: Expected config names %v, got %v", tc.description, tc.expectedConfigNames, actualConfigNames)
-		})
-	}
-}
-
-// TestDiffHardwareConfigs tests the config diff logic using maps
-func TestDiffHardwareConfigs(t *testing.T) {
-	t.Run("empty configs have no changes", func(t *testing.T) {
-		oldMap := sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{})
-		diff := diffHardwareConfigs(oldMap, []ptpv2alpha1.HardwareConfig{})
-		assert.False(t, diff.HasChanges())
-	})
-
-	t.Run("different lengths are detected as change", func(t *testing.T) {
-		cfg1 := createTestHardwareConfig("config1", "profile1", "ptp1")
-		oldMap := sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{cfg1})
-		diff := diffHardwareConfigs(oldMap, []ptpv2alpha1.HardwareConfig{})
-		assert.True(t, diff.HasChanges())
-		assert.Len(t, diff.Removed, 1)
-	})
-
-	t.Run("same configs have no changes", func(t *testing.T) {
-		cfg1 := createTestHardwareConfig("config1", "profile1", "ptp1")
-		cfg2 := createTestHardwareConfig("config1", "profile1", "ptp1")
-		oldMap := sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{cfg1})
-		diff := diffHardwareConfigs(oldMap, []ptpv2alpha1.HardwareConfig{cfg2})
-		assert.False(t, diff.HasChanges())
-	})
-
-	t.Run("different configs are detected as modified", func(t *testing.T) {
-		cfg1 := createTestHardwareConfig("config1", "profile1", "ptp1")
-		cfg2 := createTestHardwareConfig("config1", "profile2", "ptp1") // Different profile name
-		oldMap := sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{cfg1})
-		diff := diffHardwareConfigs(oldMap, []ptpv2alpha1.HardwareConfig{cfg2})
-		assert.True(t, diff.HasChanges())
-		assert.Len(t, diff.Modified, 1)
-	})
-
-	t.Run("added config is detected", func(t *testing.T) {
-		cfg1 := createTestHardwareConfig("config1", "profile1", "ptp1")
-		cfg2 := createTestHardwareConfig("config2", "profile2", "ptp2")
-		oldMap := sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{cfg1})
-		diff := diffHardwareConfigs(oldMap, []ptpv2alpha1.HardwareConfig{cfg1, cfg2})
-		assert.True(t, diff.HasChanges())
-		assert.Len(t, diff.Added, 1)
-		assert.Equal(t, "config2", diff.Added[0].Name)
-	})
-
-	t.Run("removed config is detected", func(t *testing.T) {
-		cfg1 := createTestHardwareConfig("config1", "profile1", "ptp1")
-		cfg2 := createTestHardwareConfig("config2", "profile2", "ptp2")
-		oldMap := sliceToHardwareConfigMap([]ptpv2alpha1.HardwareConfig{cfg1, cfg2})
-		diff := diffHardwareConfigs(oldMap, []ptpv2alpha1.HardwareConfig{cfg1})
-		assert.True(t, diff.HasChanges())
-		assert.Len(t, diff.Removed, 1)
-		assert.Equal(t, "config2", diff.Removed[0].Name)
-	})
-}
-
 type hardwareConfigListClient struct {
 	client.Client
 	configs []ptpv2alpha1.HardwareConfig
@@ -374,35 +168,23 @@ func (c *hardwareConfigListClient) List(_ context.Context, list client.ObjectLis
 	return nil
 }
 
-func TestLastHardwareConfigRemovalRetriesAndRestarts(t *testing.T) {
-	old := createTestHardwareConfig("config1", "profile1", "active-profile")
+func TestHardwareConfigPublicationRetries(t *testing.T) {
+	configs := []ptpv2alpha1.HardwareConfig{
+		createTestHardwareConfig("config1", "profile1", "active-profile"),
+		createTestHardwareConfig("config2", "profile2", "other-profile"),
+	}
 	handler := &MockHardwareConfigHandler{UpdateError: errors.New("update failed")}
-	trigger := &MockHardwareConfigRestartTrigger{CurrentProfiles: []string{"ptpconfig_active-profile"}}
-	r := &HardwareConfigReconciler{Client: &hardwareConfigListClient{}, HardwareConfigHandler: handler, ConfigUpdate: trigger,
-		lastAppliedConfigs: map[string]ptpv2alpha1.HardwareConfig{old.Name: old}}
+	r := &HardwareConfigReconciler{Client: &hardwareConfigListClient{configs: configs},
+		HardwareConfigHandler: handler, ConfigUpdate: &daemon.LinuxPTPConfUpdate{}}
 	result, err := r.reconcileAllConfigs(context.Background())
 	assert.NoError(t, err)
 	assert.Equal(t, backoffTime, result.RequeueAfter)
-	assert.Zero(t, trigger.RestartTriggerCount)
 	handler.UpdateError = nil
 	result, err = r.reconcileAllConfigs(context.Background())
 	assert.NoError(t, err)
 	assert.Zero(t, result.RequeueAfter)
-	assert.Empty(t, handler.LastUpdateConfigs)
+	assert.Equal(t, configs, handler.LastUpdateConfigs)
 	assert.Equal(t, 2, handler.UpdateCallCount)
-	assert.Equal(t, 1, trigger.RestartTriggerCount)
-}
-
-// TestReconcileWhenNothingChanged tests that diffHardwareConfigs detects no changes for identical configs
-func TestReconcileWhenNothingChanged(t *testing.T) {
-	initialConfigs := []ptpv2alpha1.HardwareConfig{
-		createTestHardwareConfig("config1", "profile1", "active-profile"),
-	}
-
-	// Test that diffHardwareConfigs correctly identifies unchanged configs
-	oldMap := sliceToHardwareConfigMap(initialConfigs)
-	diff := diffHardwareConfigs(oldMap, initialConfigs)
-	assert.False(t, diff.HasChanges(), "Same configs should have no changes")
 }
 
 // TestMockHandlerReturnsError tests that the mock handler returns configured errors
@@ -421,30 +203,14 @@ func TestMockHandlerReturnsError(t *testing.T) {
 	assert.Equal(t, 1, mockHandler.UpdateCallCount, "Update should have been called once")
 }
 
-// TestReconcileEmptyToSomething tests that change from empty to something is detected
-func TestReconcileEmptyToSomething(t *testing.T) {
-	emptyConfigs := []ptpv2alpha1.HardwareConfig{}
-	someConfigs := []ptpv2alpha1.HardwareConfig{
-		createTestHardwareConfig("config1", "profile1", "ptp1"),
-	}
-
-	// Empty to something should be detected as change
-	emptyMap := sliceToHardwareConfigMap(emptyConfigs)
-	someMap := sliceToHardwareConfigMap(someConfigs)
-	diff1 := diffHardwareConfigs(emptyMap, someConfigs)
-	diff2 := diffHardwareConfigs(someMap, emptyConfigs)
-	assert.True(t, diff1.HasChanges(), "Empty to something should be detected as change")
-	assert.True(t, diff2.HasChanges(), "Something to empty should be detected as change")
-}
-
 func TestHardwareConfigReconcilerFields(t *testing.T) {
 	mockHandler := &MockHardwareConfigHandler{}
-	mockTrigger := &MockHardwareConfigRestartTrigger{}
+	configUpdate := &daemon.LinuxPTPConfUpdate{}
 
 	reconciler := &HardwareConfigReconciler{
 		NodeName:              "test-node",
 		HardwareConfigHandler: mockHandler,
-		ConfigUpdate:          mockTrigger,
+		ConfigUpdate:          configUpdate,
 	}
 
 	assert.Equal(t, "test-node", reconciler.NodeName)
